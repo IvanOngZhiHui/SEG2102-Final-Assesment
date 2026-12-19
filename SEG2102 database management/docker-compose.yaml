@@ -1,0 +1,24 @@
+services:
+  postgres:
+    image: postgres:16
+    container_name: seg2102_pg
+    environment:
+      POSTGRES_USER: labuser
+      POSTGRES_PASSWORD: labpassword
+      POSTGRES_DB: seg2102
+    ports:
+      - "5432:5432"
+
+  mongo:
+    image: mongo:7.0
+    container_name: seg2102_mongo
+    ports:
+      - "27017:27017"
+    # NOTE: the original version pinned --setParameter javascriptEnabled=false,
+    # which disables server-side JS globally -- that would make a $where
+    # attack fail identically under every configuration (A/B/C/D), hiding
+    # the one thing we actually want to compare: whether the APPLICATION
+    # layer stops it. Left at MongoDB's default (JS enabled) so the four
+    # configs can be fairly compared; the trade-off (a production system
+    # should usually disable this) is worth one sentence in your
+    # Limitations subsection.
