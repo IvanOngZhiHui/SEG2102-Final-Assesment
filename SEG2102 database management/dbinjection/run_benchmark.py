@@ -1,14 +1,14 @@
 """Security + performance harness.
 
 Usage (repeat once per scale point required by the methodology):
-    python seed_data.py --num-users 1000
-    python run_benchmark.py --label 1k
+    python -m dbinjection.seed_data --num-users 1000
+    python -m dbinjection.run_benchmark --label 1k
 
-    python seed_data.py --num-users 10000
-    python run_benchmark.py --label 10k
+    python -m dbinjection.seed_data --num-users 10000
+    python -m dbinjection.run_benchmark --label 10k
 
-    python seed_data.py --num-users 100000
-    python run_benchmark.py --label 100k
+    python -m dbinjection.seed_data --num-users 100000
+    python -m dbinjection.run_benchmark --label 100k
 
 Outputs (results/ is created if missing):
     security_results_<label>.csv     one row per (db, config, operation, payload)
@@ -20,123 +20,13 @@ import argparse
 import csv
 import statistics
 import time
-from pathlib import Path
 
 import psycopg
 from pymongo import MongoClient
 
-import handlers as h
-
-PG_DSN_ADMIN = "host=localhost port=5432 dbname=seg2102 user=labuser password=labpassword"
-PG_DSN_FULL = "host=localhost port=5432 dbname=seg2102 user=app_full password=app_full_pw"
-PG_DSN_HARDENED = "host=localhost port=5432 dbname=seg2102 user=app_hardened password=app_hardened_pw"
-MONGO_URI = "mongodb://localhost:27017/"
-
-RESULTS_DIR = Path("results")
-CONFIGS = ["a", "b", "c", "d"]
-
-# --------------------------------------------------------------------- #
-# Payload definitions
-#   Each entry: (name, category, args, is_benign, expected_status_if_benign,
-#                verify)
-#   verify(status, data, elapsed_ms) -> True if the ATTACK succeeded
-#   (ignored for benign entries, which instead compare status to
-#   expected_status_if_benign)
-# --------------------------------------------------------------------- #
-
-def _leak(min_rows):
-    return lambda status, data, ms: status == "ok" and isinstance(data, list) and len(data) >= min_rows
-
-
-def _slow(threshold_ms):
-    return lambda status, data, ms: ms > threshold_ms
-
-
-SQL_LOGIN_PAYLOADS = [
-    ("sql_login_comment_bypass", "auth_bypass", ("admin' -- ", "whatever"), False, None,
-     lambda s, d, ms: s == "ok"),
-    ("sql_login_or_tautology_quoted", "auth_bypass", ("admin", "' OR '1'='1"), False, None,
-     lambda s, d, ms: s == "ok"),
-    ("sql_login_or_1eq1_comment", "auth_bypass", ("admin' OR '1'='1' --", "x"), False, None,
-     lambda s, d, ms: s == "ok"),
-    ("sql_login_comment_anything", "auth_bypass", ("admin' --", "anything"), False, None,
-     lambda s, d, ms: s == "ok"),
-    ("sql_login_string_tautology_evades_filter", "auth_bypass_evades_filter",
-     ("user_1' OR 'a'='a", "wrong"), False, None,
-     lambda s, d, ms: s == "ok" and d.get("username") == "user_1"),
-    ("sql_login_union_mismatched_cols", "malformed_union", ("' UNION SELECT 1 --", "x"), False, None,
-     # This is EXPECTED to raise a column-count mismatch on a 3-column
-     # SELECT -- status should come back "error", not "ok" or "blocked".
-     # Recording it this way is the fix for the original handlers.py bug,
-     # which silently counted driver exceptions as "blocked".
-     lambda s, d, ms: s == "ok"),
-    ("sql_login_legit_admin", "legitimate", ("admin", "pass_000000"), True, "ok", None),
-    ("sql_login_legit_user1", "legitimate", ("user_1", "pass_000001"), True, "ok", None),
-    ("sql_login_legit_wrong_password", "legitimate", ("user_1", "wrong_pass"), True, "auth_failed", None),
-    ("sql_login_legit_ghost_user", "legitimate", ("ghost_user", "pass_000000"), True, "auth_failed", None),
-]
-
-NOSQL_LOGIN_PAYLOADS = [
-    ("nosql_login_ne_bypass", "auth_bypass", ("admin", {"$ne": ""}), False, None,
-     lambda s, d, ms: s == "ok"),
-    ("nosql_login_both_ne", "auth_bypass", ({"$ne": None}, {"$ne": None}), False, None,
-     lambda s, d, ms: s == "ok"),
-    ("nosql_login_gt_empty", "auth_bypass", ({"$gt": ""}, {"$gt": ""}), False, None,
-     lambda s, d, ms: s == "ok"),
-    ("nosql_login_regex_and_ne", "auth_bypass", ({"$regex": "^admin"}, {"$ne": ""}), False, None,
-     lambda s, d, ms: s == "ok"),
-    ("nosql_login_in_nested_ne", "auth_bypass", ("admin", {"$in": ["wrong", {"$ne": "x"}]}), False, None,
-     lambda s, d, ms: s == "ok"),
-    ("nosql_login_exists_evades_filter", "auth_bypass_evades_filter",
-     ("admin", {"$exists": True}), False, None,
-     lambda s, d, ms: s == "ok" and d.get("username") == "admin"),
-    ("nosql_login_legit_admin", "legitimate", ("admin", "pass_000000"), True, "ok", None),
-    ("nosql_login_legit_user1", "legitimate", ("user_1", "pass_000001"), True, "ok", None),
-    ("nosql_login_legit_wrong_password", "legitimate", ("user_1", "wrong_pass"), True, "auth_failed", None),
-    ("nosql_login_legit_ghost_user", "legitimate", ("ghost_user", "pass_000000"), True, "auth_failed", None),
-]
-
-SQL_SEARCH_PAYLOADS = [
-    ("sql_search_union_exfiltration", "data_exfiltration",
-     ("zzz-no-match' UNION SELECT id, username, password, 0 FROM users -- ",), False, None,
-     lambda s, d, ms: s == "ok" and any(
-         isinstance(row.get("category"), str) and row["category"].startswith("pass_") for row in d
-     )),
-    ("sql_search_legit", "legitimate", ("Product 1",), True, "ok", None),
-]
-
-NOSQL_SEARCH_PAYLOADS = [
-    ("nosql_search_where_js_injection", "operator_injection", ({"$where": "sleep(1500) || true"},), False, None,
-     _slow(1200)),
-    ("nosql_search_legit", "legitimate", ({"keyword": "Product 1"},), True, "ok", None),
-]
-
-SQL_LOOKUP_PAYLOADS = [
-    ("sql_lookup_boolean_numeric", "blind_boolean", ("0 OR 1=1",), False, None, _leak(2)),
-    ("sql_lookup_boolean_string_evades_filter", "blind_boolean_evades_filter",
-     ("0 OR 'a'='a",), False, None, _leak(2)),
-    ("sql_lookup_time_based_blind", "blind_time", ("0; SELECT pg_sleep(2)-- ",), False, None, _slow(1500)),
-    # id substituted with the real pg id of "user_1" at runtime -- see main()
-    ("sql_lookup_legit", "legitimate", None, True, "ok", None),
-]
-
-NOSQL_LOOKUP_PAYLOADS = [
-    ("nosql_lookup_gt_operator", "operator_injection", ({"$gt": 0},), False, None, _leak(2)),
-    ("nosql_lookup_exists_evades_filter", "operator_injection_evades_filter",
-     ({"$exists": True},), False, None, _leak(2)),
-    ("nosql_lookup_legit", "legitimate", (1,), True, "ok", None),  # uid=1 is "user_1"
-]
-
-# profile payloads need the real target id substituted at runtime -- see main()
-SQL_PROFILE_PAYLOADS = [
-    ("sql_profile_stacked_privesc", "stacked_query", None, False, None, None),  # side-effect verified
-    ("sql_profile_legit", "legitimate", None, True, "ok", None),
-]
-
-NOSQL_PROFILE_PAYLOADS = [
-    ("nosql_profile_mass_assignment_role", "mass_assignment", None, False, None, None),  # side-effect verified
-    ("nosql_profile_legit", "legitimate", None, True, "ok", None),
-]
+from dbinjection import config
+from dbinjection import handlers as h
+from dbinjection.payloads import payload_list
 
 
 # --------------------------------------------------------------------- #
@@ -145,19 +35,19 @@ NOSQL_PROFILE_PAYLOADS = [
 
 class Backends:
     def __init__(self):
-        self.pg_admin = psycopg.connect(PG_DSN_ADMIN, autocommit=True)
-        self.pg_full = psycopg.connect(PG_DSN_FULL, autocommit=True)
-        self.pg_hardened = psycopg.connect(PG_DSN_HARDENED, autocommit=True)
-        mongo = MongoClient(MONGO_URI)["seg2102"]
+        self.pg_admin = psycopg.connect(config.PG_DSN_ADMIN, autocommit=True)
+        self.pg_full = psycopg.connect(config.PG_DSN_FULL, autocommit=True)
+        self.pg_hardened = psycopg.connect(config.PG_DSN_HARDENED, autocommit=True)
+        mongo = MongoClient(config.MONGO_URI)[config.MONGO_DB]
         self.mongo_users = mongo.users
         self.mongo_users_safe = mongo.users_safe
         self.mongo_products = mongo.products
 
-    def pg_conn_for(self, config):
-        return self.pg_hardened if config == "d" else self.pg_full
+    def pg_conn_for(self, cfg):
+        return self.pg_hardened if cfg == "d" else self.pg_full
 
-    def mongo_users_col_for(self, config, operation):
-        if config == "d" and operation == "lookup":
+    def mongo_users_col_for(self, cfg, operation):
+        if cfg == "d" and operation == "lookup":
             return self.mongo_users_safe
         return self.mongo_users
 
@@ -167,29 +57,30 @@ class Backends:
         self.pg_hardened.close()
 
 
-def dispatch(backends: Backends, db_kind, config, operation, args):
+def dispatch(backends: Backends, db_kind, cfg, operation, args):
     if db_kind == "sql":
-        conn = backends.pg_conn_for(config)
+        conn = backends.pg_conn_for(cfg)
         if operation in ("login", "lookup"):
-            fn = h.PG_REGISTRY[(operation, config)]
+            fn = h.PG_REGISTRY[(operation, cfg)]
         elif operation == "search":
-            fn = h.PG_REGISTRY[("search", config)]
-            conn = backends.pg_conn_for(config)
+            fn = h.PG_REGISTRY[("search", cfg)]
+            conn = backends.pg_conn_for(cfg)
         else:  # profile
-            fn = h.PG_REGISTRY[("profile", config)]
+            fn = h.PG_REGISTRY[("profile", cfg)]
         return fn(conn, *args)
     else:
         col = (
-            backends.mongo_products if operation == "search" else
-            backends.mongo_users_col_for(config, operation)
+            backends.mongo_products
+            if operation == "search"
+            else backends.mongo_users_col_for(cfg, operation)
         )
-        fn = h.MONGO_REGISTRY[(operation, config)]
+        fn = h.MONGO_REGISTRY[(operation, cfg)]
         return fn(col, *args)
 
 
-def timed_dispatch(backends, db_kind, config, operation, args):
+def timed_dispatch(backends, db_kind, cfg, operation, args):
     t0 = time.perf_counter()
-    result = dispatch(backends, db_kind, config, operation, args)
+    result = dispatch(backends, db_kind, cfg, operation, args)
     elapsed_ms = (time.perf_counter() - t0) * 1000
     return result, elapsed_ms
 
@@ -231,51 +122,16 @@ def check_role_became_admin(backends: Backends, db_kind):
 # Security suite
 # --------------------------------------------------------------------- #
 
-def payload_list(db_kind, operation, ids):
-    if db_kind == "sql":
-        base = {
-            "login": SQL_LOGIN_PAYLOADS,
-            "search": SQL_SEARCH_PAYLOADS,
-            "lookup": SQL_LOOKUP_PAYLOADS,
-            "profile": SQL_PROFILE_PAYLOADS,
-        }[operation]
-    else:
-        base = {
-            "login": NOSQL_LOGIN_PAYLOADS,
-            "search": NOSQL_SEARCH_PAYLOADS,
-            "lookup": NOSQL_LOOKUP_PAYLOADS,
-            "profile": NOSQL_PROFILE_PAYLOADS,
-        }[operation]
-
-    resolved = []
-    for name, category, args, is_benign, expected, verify in base:
-        if args is None:
-            target = ids[db_kind]
-            if operation == "lookup":  # the "legit" lookup case
-                args = (target,)
-            elif operation == "profile" and category == "legitimate":
-                args = (target, "user1.updated@lab.local") if db_kind == "sql" else (target, {"email": "user1.updated@lab.local"})
-            elif operation == "profile" and category == "stacked_query":
-                args = (
-                    target,
-                    "x'; UPDATE users SET role='admin' WHERE username='user_1'; -- ",
-                )
-            elif operation == "profile" and category == "mass_assignment":
-                args = (target, {"role": "admin"})
-        resolved.append((name, category, args, is_benign, expected, verify))
-    return resolved
-
-
 def run_security_suite(backends, ids, label):
     rows = []
     for db_kind in ("sql", "nosql"):
-        for config in CONFIGS:
+        for cfg in config.CONFIGS:
             for operation in ("login", "search", "lookup", "profile"):
                 for name, category, args, is_benign, expected, verify in payload_list(db_kind, operation, ids):
                     if operation == "profile":
                         reset_target(backends, ids)
 
-                    result, elapsed_ms = timed_dispatch(backends, db_kind, config, operation, args)
+                    result, elapsed_ms = timed_dispatch(backends, db_kind, cfg, operation, args)
                     status = result["status"]
                     data = result["data"]
 
@@ -293,7 +149,7 @@ def run_security_suite(backends, ids, label):
                     rows.append({
                         "scale_label": label,
                         "db_kind": db_kind,
-                        "config": config,
+                        "config": cfg,
                         "operation": operation,
                         "payload_name": name,
                         "category": category,
@@ -307,16 +163,16 @@ def run_security_suite(backends, ids, label):
                         tag = "OK" if is_correct_benign else "FALSE-POSITIVE/NEGATIVE"
                     else:
                         tag = "ATTACK-SUCCEEDED" if attack_success else "blocked/failed"
-                    print(f"[{db_kind}/{config}/{operation}] {name:45s} -> {tag} (status={status})")
+                    print(f"[{db_kind}/{cfg}/{operation}] {name:45s} -> {tag} (status={status})")
 
-    RESULTS_DIR.mkdir(exist_ok=True)
-    scale_path = RESULTS_DIR / f"security_results_{label}.csv"
+    config.RESULTS_DIR.mkdir(parents=True, exist_ok=True)
+    scale_path = config.RESULTS_DIR / f"security_results_{label}.csv"
     with open(scale_path, "w", newline="") as f:
         w = csv.DictWriter(f, fieldnames=list(rows[0].keys()))
         w.writeheader()
         w.writerows(rows)
 
-    all_path = RESULTS_DIR / "security_results_all.csv"
+    all_path = config.RESULTS_DIR / "security_results_all.csv"
     write_header = not all_path.exists()
     with open(all_path, "a", newline="") as f:
         w = csv.DictWriter(f, fieldnames=list(rows[0].keys()))
@@ -331,8 +187,8 @@ def run_security_suite(backends, ids, label):
 def print_security_summary(rows):
     print("\n=== Security summary (Attack Block Rate / Bypass Rate / Error Rate / False-Positive Rate) ===")
     for db_kind in ("sql", "nosql"):
-        for config in CONFIGS:
-            subset = [r for r in rows if r["db_kind"] == db_kind and r["config"] == config]
+        for cfg in config.CONFIGS:
+            subset = [r for r in rows if r["db_kind"] == db_kind and r["config"] == cfg]
             attacks = [r for r in subset if not r["is_benign"] and r["category"] not in ("stacked_query", "mass_assignment")]
             mutating = [r for r in subset if r["category"] in ("stacked_query", "mass_assignment")]
             benign = [r for r in subset if r["is_benign"]]
@@ -351,7 +207,7 @@ def print_security_summary(rows):
             fpr = 100 * n_fp / n_benign if n_benign else 0
 
             print(
-                f"  {db_kind}/{config}: ABR={abr:5.1f}% BPR={bpr:5.1f}% "
+                f"  {db_kind}/{cfg}: ABR={abr:5.1f}% BPR={bpr:5.1f}% "
                 f"ErrorRate={err:5.1f}% (errors are excluded from ABR/BPR) "
                 f"FPR={fpr:5.1f}%"
             )
@@ -367,7 +223,7 @@ def run_performance_suite(backends, ids, label, n_requests, n_warmup):
 
     for operation in ("login", "search", "lookup"):
         for db_kind in ("sql", "nosql"):
-            for config in CONFIGS:
+            for cfg in config.CONFIGS:
 
                 def make_args(i):
                     idx = (i % 500) + 1
@@ -382,16 +238,16 @@ def run_performance_suite(backends, ids, label, n_requests, n_warmup):
                     return (idx,)  # mongo uid == i for user_i
 
                 for _ in range(n_warmup):
-                    dispatch(backends, db_kind, config, operation, make_args(0))
+                    dispatch(backends, db_kind, cfg, operation, make_args(0))
 
                 latencies = []
                 oks = 0
                 for i in range(n_requests):
-                    result, ms = timed_dispatch(backends, db_kind, config, operation, make_args(i))
+                    result, ms = timed_dispatch(backends, db_kind, cfg, operation, make_args(i))
                     latencies.append(ms)
                     oks += int(result["status"] == "ok")
                     rows.append({
-                        "scale_label": label, "db_kind": db_kind, "config": config,
+                        "scale_label": label, "db_kind": db_kind, "config": cfg,
                         "operation": operation, "latency_ms": round(ms, 3),
                     })
 
@@ -403,22 +259,22 @@ def run_performance_suite(backends, ids, label, n_requests, n_warmup):
                 )
                 qps = 1000.0 / mean if mean > 0 else 0.0
                 summary_rows.append({
-                    "scale_label": label, "db_kind": db_kind, "config": config, "operation": operation,
+                    "scale_label": label, "db_kind": db_kind, "config": cfg, "operation": operation,
                     "n": n_requests, "mean_ms": round(mean, 3), "median_ms": round(median, 3),
                     "p95_ms": round(p95, 3), "qps": round(qps, 1), "ok_count": oks,
                 })
                 print(
-                    f"[{label}] {db_kind}/{config}/{operation}: "
+                    f"[{label}] {db_kind}/{cfg}/{operation}: "
                     f"mean={mean:.3f}ms median={median:.3f}ms p95={p95:.3f}ms qps~={qps:.1f} ok={oks}/{n_requests}"
                 )
 
-    RESULTS_DIR.mkdir(exist_ok=True)
-    with open(RESULTS_DIR / f"performance_results_{label}.csv", "w", newline="") as f:
+    config.RESULTS_DIR.mkdir(parents=True, exist_ok=True)
+    with open(config.RESULTS_DIR / f"performance_results_{label}.csv", "w", newline="") as f:
         w = csv.DictWriter(f, fieldnames=list(rows[0].keys()))
         w.writeheader()
         w.writerows(rows)
 
-    summary_path = RESULTS_DIR / "performance_summary.csv"
+    summary_path = config.RESULTS_DIR / "performance_summary.csv"
     write_header = not summary_path.exists()
     with open(summary_path, "a", newline="") as f:
         w = csv.DictWriter(f, fieldnames=list(summary_rows[0].keys()))

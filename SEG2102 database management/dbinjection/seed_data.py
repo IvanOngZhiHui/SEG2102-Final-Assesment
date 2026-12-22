@@ -1,9 +1,9 @@
 """Seed both databases with users + products at a chosen scale.
 
 Usage:
-    python seed_data.py --num-users 1000
-    python seed_data.py --num-users 10000
-    python seed_data.py --num-users 100000
+    python -m dbinjection.seed_data --num-users 1000
+    python -m dbinjection.seed_data --num-users 10000
+    python -m dbinjection.seed_data --num-users 100000
 
 Each run drops and recreates both the users and products data, so re-run
 this before each scale point of your benchmark (1k / 10k / 100k per the
@@ -17,10 +17,7 @@ import random
 import psycopg
 from pymongo import MongoClient
 
-PG_DSN = "host=localhost port=5432 dbname=seg2102 user=labuser password=labpassword"
-MONGO_URI = "mongodb://localhost:27017/"
-
-CATEGORIES = ["electronics", "books", "home", "toys", "sports"]
+from dbinjection import config
 
 
 def make_users(num_users):
@@ -39,7 +36,7 @@ def make_products(num_products, rng):
     return [
         (
             f"Product {i}",
-            rng.choice(CATEGORIES),
+            rng.choice(config.PRODUCT_CATEGORIES),
             round(rng.uniform(5, 999), 2),
             f"synthetic catalog item {i}",
         )
@@ -48,7 +45,7 @@ def make_products(num_products, rng):
 
 
 def seed_postgres(users, products):
-    with psycopg.connect(PG_DSN) as conn:
+    with psycopg.connect(config.PG_DSN_ADMIN) as conn:
         with conn.cursor() as cur:
             cur.execute("DROP TABLE IF EXISTS users CASCADE;")
             cur.execute("DROP TABLE IF EXISTS products CASCADE;")
@@ -92,38 +89,56 @@ def seed_postgres(users, products):
             #             cannot write to the "role" column -- Postgres
             #             itself refuses it, independent of the Python code.
             cur.execute(
-                """
+                f"""
                 DO $$
                 BEGIN
-                    IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'app_full') THEN
-                        CREATE ROLE app_full LOGIN PASSWORD 'app_full_pw';
+                    IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = '{config.PG_FULL_USER}') THEN
+                        CREATE ROLE {config.PG_FULL_USER} LOGIN PASSWORD '{config.PG_FULL_PASSWORD}';
                     END IF;
-                    IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'app_hardened') THEN
-                        CREATE ROLE app_hardened LOGIN PASSWORD 'app_hardened_pw';
+                    IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = '{config.PG_HARDENED_USER}') THEN
+                        CREATE ROLE {config.PG_HARDENED_USER} LOGIN PASSWORD '{config.PG_HARDENED_PASSWORD}';
                     END IF;
                 END
                 $$;
                 """
             )
-            cur.execute("GRANT CONNECT ON DATABASE seg2102 TO app_full, app_hardened;")
-            cur.execute("GRANT USAGE ON SCHEMA public TO app_full, app_hardened;")
+            cur.execute(
+                f"GRANT CONNECT ON DATABASE {config.PG_DB} TO {config.PG_FULL_USER}, {config.PG_HARDENED_USER};"
+            )
+            cur.execute(
+                f"GRANT USAGE ON SCHEMA public TO {config.PG_FULL_USER}, {config.PG_HARDENED_USER};"
+            )
 
-            cur.execute("GRANT SELECT, INSERT, UPDATE, DELETE ON users, products TO app_full;")
-            cur.execute("GRANT USAGE, SELECT ON SEQUENCE users_id_seq TO app_full;")
+            cur.execute(
+                f"GRANT SELECT, INSERT, UPDATE, DELETE ON users, products TO {config.PG_FULL_USER};"
+            )
+            cur.execute(
+                f"GRANT USAGE, SELECT ON SEQUENCE users_id_seq TO {config.PG_FULL_USER};"
+            )
 
-            cur.execute("GRANT SELECT, INSERT, DELETE ON users TO app_hardened;")
-            cur.execute("GRANT UPDATE (email) ON users TO app_hardened;")  # role/password NOT grantable
-            cur.execute("GRANT SELECT ON products TO app_hardened;")
-            cur.execute("GRANT USAGE, SELECT ON SEQUENCE users_id_seq TO app_hardened;")
+            cur.execute(
+                f"GRANT SELECT, INSERT, DELETE ON users TO {config.PG_HARDENED_USER};"
+            )
+            cur.execute(
+                f"GRANT UPDATE (email) ON users TO {config.PG_HARDENED_USER};"
+            )  # role/password NOT grantable
+            cur.execute(
+                f"GRANT SELECT ON products TO {config.PG_HARDENED_USER};"
+            )
+            cur.execute(
+                f"GRANT USAGE, SELECT ON SEQUENCE users_id_seq TO {config.PG_HARDENED_USER};"
+            )
 
         conn.commit()
-    print(f"[postgres] seeded {len(users)} users, {len(products)} products; "
-          f"app_full / app_hardened roles ready")
+    print(
+        f"[postgres] seeded {len(users)} users, {len(products)} products; "
+        f"{config.PG_FULL_USER} / {config.PG_HARDENED_USER} roles ready"
+    )
 
 
 def seed_mongo(users, products):
-    client = MongoClient(MONGO_URI)
-    db = client["seg2102"]
+    client = MongoClient(config.MONGO_URI)
+    db = client[config.MONGO_DB]
 
     db.users.drop()
     db.products.drop()
@@ -160,12 +175,16 @@ def seed_mongo(users, products):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--num-users", type=int, default=10_000)
-    parser.add_argument("--num-products", type=int, default=None,
-                         help="defaults to max(100, num_users // 20)")
+    parser.add_argument(
+        "--num-products",
+        type=int,
+        default=None,
+        help="defaults to max(100, num_users // 20)",
+    )
     args = parser.parse_args()
 
     num_products = args.num_products or max(100, args.num_users // 20)
-    rng = random.Random(42)
+    rng = random.Random(config.SEED_RNG_SEED)
 
     users = make_users(args.num_users)
     products = make_products(num_products, rng)

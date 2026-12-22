@@ -3,11 +3,11 @@ services:
     image: postgres:16
     container_name: seg2102_pg
     environment:
-      POSTGRES_USER: labuser
-      POSTGRES_PASSWORD: labpassword
-      POSTGRES_DB: seg2102
+      POSTGRES_USER: ${PG_ADMIN_USER:-labuser}
+      POSTGRES_PASSWORD: ${PG_ADMIN_PASSWORD:-labpassword}
+      POSTGRES_DB: ${PG_DB:-seg2102}
     ports:
-      - "5432:5432"
+      - "${PG_PORT:-5432}:5432"
 
   mongo:
     image: mongo:7.0

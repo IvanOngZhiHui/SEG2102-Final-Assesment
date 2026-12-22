@@ -1,7 +1,7 @@
 """Verifies the exact SQL text configs A/C build, and that B/D never put
 attacker input into the query text at all -- without a live Postgres.
 """
-import handlers as h
+from dbinjection import handlers as h
 
 
 class FakeCursor:
@@ -47,7 +47,7 @@ def check(label, cond):
     assert cond, label
 
 
-def main():
+def test_offline_sql_strings():
     conn = FakeConn()
     h.pg_login_a(conn, "admin' -- ", "irrelevant")
     query, params = conn.cur.executed[-1]
@@ -95,4 +95,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    test_offline_sql_strings()

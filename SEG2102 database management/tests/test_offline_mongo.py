@@ -1,6 +1,7 @@
 """Sanity check of handlers.py's Mongo logic without a live MongoDB."""
 import mongomock
-import handlers as h
+
+from dbinjection import handlers as h
 
 
 def make_col():
@@ -19,7 +20,7 @@ def check(label, cond):
     assert cond, label
 
 
-def main():
+def test_offline_mongo():
     col = make_col()
 
     # --- config A ---
@@ -74,4 +75,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    test_offline_mongo()
