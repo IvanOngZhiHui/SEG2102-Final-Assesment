@@ -33,6 +33,9 @@ Four configurations per operation, mirroring the methodology:
                               (app_hardened role for Postgres; the
                               users_safe view for Mongo reads).
 """
+from __future__ import annotations
+
+from decimal import Decimal
 import re
 from typing import Any
 
@@ -42,6 +45,12 @@ _SQL_BLOCKLIST_RE = re.compile(
     re.IGNORECASE,
 )
 _MONGO_OP_BLOCKLIST = {"$ne", "$gt", "$gte", "$lt", "$lte", "$regex", "$where"}
+
+# Strict validation constants (configs B and D).
+_INT_ID_RE = re.compile(r"^[0-9]+$")
+_MAX_INT32 = 2_147_483_647
+_ALLOWED_SEARCH_FIELDS = frozenset({"keyword", "category"})
+_ALLOWED_PROFILE_FIELDS = frozenset({"email"})
 
 
 def _sql_blocked(value) -> bool:
@@ -62,6 +71,66 @@ def _mongo_scan_blocked(obj, depth=0) -> bool:
     return False
 
 
+def _safe_rollback(conn) -> None:
+    try:
+        conn.rollback()
+    except Exception:
+        pass
+
+
+def _escape_like(value: str) -> str:
+    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def _validate_user_id(user_id: Any) -> tuple[int | None, str | None]:
+    if isinstance(user_id, bool) or not isinstance(user_id, (int, str)):
+        return None, f"invalid id type: {type(user_id).__name__}"
+    if isinstance(user_id, str):
+        if not _INT_ID_RE.fullmatch(user_id):
+            return None, f"non-numeric id: {user_id!r}"
+        uid = int(user_id)
+    else:
+        uid = user_id
+    if uid < 0:
+        return None, f"negative id: {uid}"
+    if uid > _MAX_INT32:
+        return None, f"id out of range: {uid}"
+    return uid, None
+
+
+def _validate_str(value: Any, label: str, *, allow_empty: bool = True) -> str | None:
+    if not isinstance(value, str):
+        return f"{label} must be a string"
+    if "\x00" in value:
+        return f"{label} must not contain NUL bytes"
+    if not allow_empty and not value.strip():
+        return f"{label} must be a non-empty string"
+    return None
+
+
+def _format_product_row(row) -> dict:
+    price = float(row[3]) if isinstance(row[3], Decimal) else row[3]
+    return {"id": row[0], "name": row[1], "category": row[2], "price": price}
+
+
+def _format_user_row(row) -> dict:
+    return {"id": row[0], "username": row[1], "email": row[2], "role": row[3]}
+
+
+def _build_mongo_search_query_a(filter_obj: Any) -> Any:
+    if filter_obj is None:
+        return {}
+    if not isinstance(filter_obj, dict):
+        return filter_obj
+    query = {}
+    for key, value in filter_obj.items():
+        if key == "keyword":
+            query["name"] = {"$regex": value, "$options": "i"} if isinstance(value, str) else value
+        else:
+            query[key] = value
+    return query
+
+
 # ======================================================================
 # PostgreSQL
 # ======================================================================
@@ -76,7 +145,7 @@ def pg_login_a(conn, username: Any, password: Any) -> dict:
             row = cur.fetchone()
         conn.commit()
     except Exception as exc:
-        conn.rollback()
+        _safe_rollback(conn)
         return {"status": "error", "data": str(exc)}
     if row is None:
         return {"status": "auth_failed", "data": None}
@@ -84,15 +153,20 @@ def pg_login_a(conn, username: Any, password: Any) -> dict:
 
 
 def pg_login_b(conn, username: Any, password: Any) -> dict:
-    if not isinstance(username, str) or not isinstance(password, str):
-        return {"status": "blocked", "data": "non-string credential"}
-    with conn.cursor() as cur:
-        cur.execute(
-            "SELECT id, username, role FROM users WHERE username = %s AND password = %s",
-            (username, password),
-        )
-        row = cur.fetchone()
-    conn.commit()
+    err = _validate_str(username, "username") or _validate_str(password, "password")
+    if err is not None:
+        return {"status": "blocked", "data": err}
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT id, username, role FROM users WHERE username = %s AND password = %s",
+                (username, password),
+            )
+            row = cur.fetchone()
+        conn.commit()
+    except Exception as exc:
+        _safe_rollback(conn)
+        return {"status": "error", "data": str(exc)}
     if row is None:
         return {"status": "auth_failed", "data": None}
     return {"status": "ok", "data": {"id": row[0], "username": row[1], "role": row[2]}}
@@ -111,26 +185,35 @@ def pg_login_d(conn, username: Any, password: Any) -> dict:
 # --------------------------------------------------------- search (text) --
 
 def pg_search_a(conn, keyword: Any) -> dict:
-    query = f"SELECT id, name, category, price FROM products WHERE name ILIKE '%{keyword}%'"
+    query = f"SELECT id, name, category, price FROM products WHERE name ILIKE '%{keyword}%' ORDER BY name, id"
     try:
         with conn.cursor() as cur:
             cur.execute(query)
             rows = cur.fetchall()
         conn.commit()
     except Exception as exc:
-        conn.rollback()
+        _safe_rollback(conn)
         return {"status": "error", "data": str(exc)}
-    return {"status": "ok", "data": [{"id": r[0], "name": r[1], "category": r[2], "price": r[3]} for r in rows]}
+    return {"status": "ok", "data": [_format_product_row(r) for r in rows]}
 
 
 def pg_search_b(conn, keyword: Any) -> dict:
-    if not isinstance(keyword, str):
-        return {"status": "blocked", "data": "keyword must be a string"}
-    with conn.cursor() as cur:
-        cur.execute("SELECT id, name, category, price FROM products WHERE name ILIKE %s", (f"%{keyword}%",))
-        rows = cur.fetchall()
-    conn.commit()
-    return {"status": "ok", "data": [{"id": r[0], "name": r[1], "category": r[2], "price": r[3]} for r in rows]}
+    err = _validate_str(keyword, "keyword")
+    if err is not None:
+        return {"status": "blocked", "data": err}
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT id, name, category, price FROM products "
+                "WHERE name ILIKE %s ESCAPE '\\' ORDER BY name, id",
+                (f"%{_escape_like(keyword)}%",),
+            )
+            rows = cur.fetchall()
+        conn.commit()
+    except Exception as exc:
+        _safe_rollback(conn)
+        return {"status": "error", "data": str(exc)}
+    return {"status": "ok", "data": [_format_product_row(r) for r in rows]}
 
 
 def pg_search_c(conn, keyword: Any) -> dict:
@@ -146,32 +229,38 @@ def pg_search_d(conn, keyword: Any) -> dict:
 # ------------------------------------------------------- lookup by id --
 
 def pg_lookup_a(conn, user_id: Any) -> dict:
-    query = f"SELECT id, username, role FROM users WHERE id = {user_id}"
+    query = f"SELECT id, username, email, role FROM users WHERE id = {user_id} ORDER BY id"
     try:
         with conn.cursor() as cur:
             cur.execute(query)
             rows = cur.fetchall()
         conn.commit()
     except Exception as exc:
-        conn.rollback()
+        _safe_rollback(conn)
         return {"status": "error", "data": str(exc)}
     if not rows:
         return {"status": "not_found", "data": []}
-    return {"status": "ok", "data": [{"id": r[0], "username": r[1], "role": r[2]} for r in rows]}
+    return {"status": "ok", "data": [_format_user_row(r) for r in rows]}
 
 
 def pg_lookup_b(conn, user_id: Any) -> dict:
+    uid, err = _validate_user_id(user_id)
+    if err is not None:
+        return {"status": "blocked", "data": err}
     try:
-        uid = int(user_id)
-    except (TypeError, ValueError):
-        return {"status": "blocked", "data": f"non-numeric id: {user_id!r}"}
-    with conn.cursor() as cur:
-        cur.execute("SELECT id, username, role FROM users WHERE id = %s", (uid,))
-        row = cur.fetchone()
-    conn.commit()
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT id, username, email, role FROM users WHERE id = %s ORDER BY id",
+                (uid,),
+            )
+            row = cur.fetchone()
+        conn.commit()
+    except Exception as exc:
+        _safe_rollback(conn)
+        return {"status": "error", "data": str(exc)}
     if row is None:
         return {"status": "not_found", "data": []}
-    return {"status": "ok", "data": [{"id": row[0], "username": row[1], "role": row[2]}]}
+    return {"status": "ok", "data": [_format_user_row(row)]}
 
 
 def pg_lookup_c(conn, user_id: Any) -> dict:
@@ -194,22 +283,26 @@ def pg_profile_update_a(conn, user_id: Any, email: Any) -> dict:
             affected = cur.rowcount
         conn.commit()
     except Exception as exc:
-        conn.rollback()
+        _safe_rollback(conn)
         return {"status": "error", "data": str(exc)}
     return {"status": "ok", "data": {"rows_affected": affected}}
 
 
 def pg_profile_update_b(conn, user_id: Any, email: Any) -> dict:
+    uid, err = _validate_user_id(user_id)
+    if err is not None:
+        return {"status": "blocked", "data": err}
+    email_err = _validate_str(email, "email", allow_empty=False)
+    if email_err is not None:
+        return {"status": "blocked", "data": email_err}
     try:
-        uid = int(user_id)
-    except (TypeError, ValueError):
-        return {"status": "blocked", "data": f"non-numeric id: {user_id!r}"}
-    if not isinstance(email, str):
-        return {"status": "blocked", "data": "email must be a string"}
-    with conn.cursor() as cur:
-        cur.execute("UPDATE users SET email = %s WHERE id = %s", (email, uid))
-        affected = cur.rowcount
-    conn.commit()
+        with conn.cursor() as cur:
+            cur.execute("UPDATE users SET email = %s WHERE id = %s", (email, uid))
+            affected = cur.rowcount
+        conn.commit()
+    except Exception as exc:
+        _safe_rollback(conn)
+        return {"status": "error", "data": str(exc)}
     return {"status": "ok", "data": {"rows_affected": affected}}
 
 
@@ -227,7 +320,8 @@ def pg_profile_update_d(conn, user_id: Any, email: Any) -> dict:
 # MongoDB
 # ======================================================================
 
-PUBLIC_FIELDS = {"_id": 0, "password": 0}
+PUBLIC_FIELDS = {"_id": 0, "uid": 1, "username": 1, "email": 1, "role": 1}
+PRODUCT_FIELDS = {"_id": 0, "name": 1, "category": 1, "price": 1}
 
 # ---------------------------------------------------------------- login --
 
@@ -242,9 +336,13 @@ def mongo_login_a(col, username: Any, password: Any) -> dict:
 
 
 def mongo_login_b(col, username: Any, password: Any) -> dict:
-    if not isinstance(username, str) or not isinstance(password, str):
-        return {"status": "blocked", "data": "non-string credential"}
-    doc = col.find_one({"username": username, "password": password})
+    err = _validate_str(username, "username") or _validate_str(password, "password")
+    if err is not None:
+        return {"status": "blocked", "data": err}
+    try:
+        doc = col.find_one({"username": username, "password": password})
+    except Exception as exc:
+        return {"status": "error", "data": str(exc)}
     if doc is None:
         return {"status": "auth_failed", "data": None}
     return {"status": "ok", "data": {"uid": doc["uid"], "username": doc["username"], "role": doc["role"]}}
@@ -263,27 +361,39 @@ def mongo_login_d(col, username: Any, password: Any) -> dict:
 # --------------------------------------------------------- search (text) --
 
 def mongo_search_a(col, filter_obj: Any) -> dict:
+    query = _build_mongo_search_query_a(filter_obj)
     try:
-        docs = list(col.find(filter_obj or {}, {"_id": 0}))
+        docs = list(col.find(query, PRODUCT_FIELDS).sort("name", 1))
     except Exception as exc:
         return {"status": "error", "data": str(exc)}
     return {"status": "ok", "data": docs}
 
 
 def mongo_search_b(col, filter_obj: Any) -> dict:
-    filter_obj = filter_obj or {}
+    if not isinstance(filter_obj, dict):
+        return {"status": "blocked", "data": "search filter must be a dict"}
+    if not all(isinstance(k, str) for k in filter_obj.keys()):
+        return {"status": "blocked", "data": "filter keys must be strings"}
+    extra = set(filter_obj.keys()) - _ALLOWED_SEARCH_FIELDS
+    if extra:
+        return {"status": "blocked", "data": f"disallowed fields: {sorted(extra)}"}
     safe = {}
-    keyword = filter_obj.get("keyword")
-    category = filter_obj.get("category")
-    if keyword is not None:
-        if not isinstance(keyword, str):
-            return {"status": "blocked", "data": "keyword must be a string"}
+    if "keyword" in filter_obj:
+        keyword = filter_obj["keyword"]
+        err = _validate_str(keyword, "keyword")
+        if err is not None:
+            return {"status": "blocked", "data": err}
         safe["name"] = {"$regex": re.escape(keyword), "$options": "i"}
-    if category is not None:
-        if not isinstance(category, str):
-            return {"status": "blocked", "data": "category must be a string"}
+    if "category" in filter_obj:
+        category = filter_obj["category"]
+        err = _validate_str(category, "category")
+        if err is not None:
+            return {"status": "blocked", "data": err}
         safe["category"] = category
-    docs = list(col.find(safe, {"_id": 0}))
+    try:
+        docs = list(col.find(safe, PRODUCT_FIELDS).sort("name", 1))
+    except Exception as exc:
+        return {"status": "error", "data": str(exc)}
     return {"status": "ok", "data": docs}
 
 
@@ -301,7 +411,7 @@ def mongo_search_d(col, filter_obj: Any) -> dict:
 
 def mongo_lookup_a(col, uid: Any) -> dict:
     try:
-        docs = list(col.find({"uid": uid}, PUBLIC_FIELDS))
+        docs = list(col.find({"uid": uid}, PUBLIC_FIELDS).sort("uid", 1))
     except Exception as exc:
         return {"status": "error", "data": str(exc)}
     if not docs:
@@ -310,13 +420,13 @@ def mongo_lookup_a(col, uid: Any) -> dict:
 
 
 def mongo_lookup_b(col, uid: Any) -> dict:
-    if isinstance(uid, bool) or not isinstance(uid, (int, str)):
-        return {"status": "blocked", "data": f"invalid id type: {type(uid).__name__}"}
+    uid_int, err = _validate_user_id(uid)
+    if err is not None:
+        return {"status": "blocked", "data": err}
     try:
-        uid_int = int(uid)
-    except (TypeError, ValueError):
-        return {"status": "blocked", "data": f"non-numeric id: {uid!r}"}
-    doc = col.find_one({"uid": uid_int}, PUBLIC_FIELDS)
+        doc = col.find_one({"uid": uid_int}, PUBLIC_FIELDS)
+    except Exception as exc:
+        return {"status": "error", "data": str(exc)}
     if doc is None:
         return {"status": "not_found", "data": []}
     return {"status": "ok", "data": [doc]}
@@ -332,8 +442,7 @@ def mongo_lookup_d(col_safe_view, uid: Any) -> dict:
     # Intended to be called with the users_safe VIEW, not the users
     # collection -- password is projected out at the database level here,
     # not just by this function's own projection argument.
-    check = mongo_lookup_b(col_safe_view, uid)
-    return check
+    return mongo_lookup_b(col_safe_view, uid)
 
 
 # -------------------------------------------------------- profile update --
@@ -341,28 +450,35 @@ def mongo_lookup_d(col_safe_view, uid: Any) -> dict:
 def mongo_profile_update_a(col, uid: Any, update_obj: Any) -> dict:
     # Vulnerable mass assignment: whatever fields the client sends (e.g.
     # {"role": "admin"}) are applied with no allow-list at all.
+    payload = {} if update_obj is None else update_obj
     try:
-        result = col.update_one({"uid": uid}, {"$set": update_obj or {}})
+        result = col.update_one({"uid": uid}, {"$set": payload})
     except Exception as exc:
         return {"status": "error", "data": str(exc)}
     return {"status": "ok", "data": {"matched": result.matched_count, "modified": result.modified_count}}
 
 
 def mongo_profile_update_b(col, uid: Any, update_obj: Any) -> dict:
-    if isinstance(uid, bool) or not isinstance(uid, (int, str)):
-        return {"status": "blocked", "data": f"invalid id type: {type(uid).__name__}"}
-    try:
-        uid_int = int(uid)
-    except (TypeError, ValueError):
-        return {"status": "blocked", "data": f"non-numeric id: {uid!r}"}
-    update_obj = update_obj or {}
-    email = update_obj.get("email")
-    if email is None or not isinstance(email, str):
-        return {"status": "blocked", "data": "email is required and must be a string"}
-    extra = set(update_obj.keys()) - {"email"}
+    uid_int, err = _validate_user_id(uid)
+    if err is not None:
+        return {"status": "blocked", "data": err}
+    if not isinstance(update_obj, dict):
+        return {"status": "blocked", "data": "update payload must be a dict"}
+    if not all(isinstance(k, str) for k in update_obj.keys()):
+        return {"status": "blocked", "data": "update keys must be strings"}
+    extra = set(update_obj.keys()) - _ALLOWED_PROFILE_FIELDS
     if extra:
         return {"status": "blocked", "data": f"disallowed fields: {sorted(extra)}"}
-    result = col.update_one({"uid": uid_int}, {"$set": {"email": email}})
+    email = update_obj.get("email")
+    if email is None:
+        return {"status": "blocked", "data": "email is required and must be a non-empty string"}
+    email_err = _validate_str(email, "email", allow_empty=False)
+    if email_err is not None:
+        return {"status": "blocked", "data": email_err}
+    try:
+        result = col.update_one({"uid": uid_int}, {"$set": {"email": email}})
+    except Exception as exc:
+        return {"status": "error", "data": str(exc)}
     return {"status": "ok", "data": {"matched": result.matched_count, "modified": result.modified_count}}
 
 
