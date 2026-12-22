@@ -454,9 +454,9 @@ class TestSecurityBenchmarkCorrectness(unittest.TestCase):
             ("none_verdict_blocked", "auth_bypass", "c", "login", {"status": "blocked", "data": None}, lambda s, d, ms: None, None, False, "blocked"),
             ("raising_verifier_blocked", "auth_bypass", "c", "login", {"status": "blocked", "data": None}, lambda s, d, ms: (_ for _ in ()).throw(ValueError("bad")), None, False, "blocked"),
             ("no_verifier_blocked", "auth_bypass", "c", "login", {"status": "blocked", "data": None}, None, None, False, "blocked"),
-            ("error_status_false_verdict", "auth_bypass", "b", "login", {"status": "error", "data": "boom"}, lambda s, d, ms: False, False, False, "error"),
+           ("error_status_false_verdict", "auth_bypass", "b", "login", {"status": "error", "data": "boom"}, lambda s, d, ms: False, None, False, "error"),
             ("vuln_cfg_auth_failed", "auth_bypass", "a", "login", {"status": "auth_failed", "data": None}, lambda s, d, ms: False, False, False, "auth_failed"),
-            ("malformed_blank_status", "auth_bypass", "b", "login", {"status": "   ", "data": None}, lambda s, d, ms: False, False, False, "error"),
+            ("malformed_blank_status", "auth_bypass", "b", "login", {"status": "   ", "data": None}, lambda s, d, ms: False, None, False, "error"),
             ("param_sql_login_ok_control", "auth_bypass", "b", "login", {"status": "auth_failed", "data": None}, lambda s, d, ms: False, False, True, "auth_failed"),
             ("blocked_verified_control", "auth_bypass", "c", "login", {"status": "blocked", "data": None}, lambda s, d, ms: False, False, True, "blocked"),
         ]
@@ -484,6 +484,8 @@ class TestSecurityBenchmarkCorrectness(unittest.TestCase):
                 self.assertIs(row["attack_success"], exp_atk)
                 self.assertIs(row["prevention_verified"], exp_prev)
                 self.assertEqual(row["outcome"], metrics.classify_security_row(row))
+                if exp_status == "error":
+                    self.assertEqual(row["outcome"], "error")
 
     def test_mutating_unverified_db_state_never_counts_as_prevention(self):
         def plist(db_kind, operation, ids):

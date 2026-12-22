@@ -19,6 +19,102 @@ from dbinjection.verification import (
     verify_mutating_attack,
 )
 
+_ERROR_STATUSES = frozenset(
+    {
+        "error",
+        "db_error",
+        "driver_error",
+        "connection_error",
+        "operational_error",
+        "interface_error",
+        "database_error",
+    }
+)
+_TIMEOUT_STATUSES = frozenset(
+    {
+        "timeout",
+        "timed_out",
+        "query_timeout",
+        "lock_timeout",
+        "statement_timeout",
+        "execution_timeout",
+        "socket_timeout",
+    }
+)
+_TIMEOUT_TYPE_MARKERS = (
+    "timeout",
+    "timedout",
+    "querycanceled",
+    "locknotavailable",
+)
+_TIMEOUT_MSG_MARKERS = (
+    "statement timeout",
+    "lock timeout",
+    "canceling statement",
+    "exceeded time limit",
+    "maxtimems",
+    "max time",
+    "timed out",
+    "timeout",
+    "querycanceled",
+    "lock not available",
+)
+
+
+def _normalize_status(status) -> str:
+    return status.strip().lower() if isinstance(status, str) else ""
+
+
+def _is_timeout_exception(exc: BaseException) -> bool:
+    if isinstance(exc, TimeoutError):
+        return True
+    for cls in type(exc).__mro__:
+        cls_name = cls.__name__.lower()
+        if any(marker in cls_name for marker in _TIMEOUT_TYPE_MARKERS):
+            return True
+    msg = str(exc).lower()
+    return any(marker in msg for marker in _TIMEOUT_MSG_MARKERS)
+
+
+def _classify_execution_error(
+    raw_status: str, data, raised_exc: BaseException | None
+) -> str | None:
+    """Return 'database timeout', 'database/driver error', or None if not an error."""
+    normalized = _normalize_status(raw_status)
+    if raised_exc is not None:
+        return (
+            "database timeout"
+            if _is_timeout_exception(raised_exc)
+            else "database/driver error"
+        )
+    if normalized in _TIMEOUT_STATUSES:
+        return "database timeout"
+    if normalized in _ERROR_STATUSES:
+        msg = str(data).lower() if data is not None else ""
+        if any(marker in msg for marker in _TIMEOUT_MSG_MARKERS):
+            return "database timeout"
+        return "database/driver error"
+    return None
+
+
+def _format_error_detail(
+    error_kind: str, raw_status: str, data, elapsed_ms: float
+) -> str:
+    normalized = _normalize_status(raw_status)
+    data_text = str(data).strip() if data is not None else ""
+    if normalized and normalized != "error":
+        source = (
+            f"status={raw_status!r}: {data_text}"
+            if data_text
+            else f"status={raw_status!r}"
+        )
+    else:
+        source = data_text
+    head = f"{error_kind} ({source})" if source else error_kind
+    return (
+        f"{head}; elapsed time ({elapsed_ms:.2f}ms) alone is not treated as attack success"
+    )
+
 
 def _verify_user_baseline(backends, ids, db_kind):
     """Independently verify that the target user matches baseline state."""
@@ -105,6 +201,7 @@ def run_security_suite(backends, ids, label):
                     verification_detail = ""
                     elapsed_ms = 0.0
                     status = "error"
+                    error_kind = None
 
                     if db_kind in contaminated_dbs:
                         state_verified = False
@@ -130,12 +227,14 @@ def run_security_suite(backends, ids, label):
                             verification_detail = pre_reset_error
                         else:
                             try:
+                                raised_exc = None
                                 t0 = time.perf_counter()
                                 try:
                                     result = dispatch(backends, db_kind, cfg, operation, args)
                                     elapsed_ms = (time.perf_counter() - t0) * 1000
                                 except Exception as exc:
                                     elapsed_ms = (time.perf_counter() - t0) * 1000
+                                    raised_exc = exc
                                     result = {
                                         "status": "error",
                                         "data": f"{type(exc).__name__}: {exc}",
@@ -150,16 +249,44 @@ def run_security_suite(backends, ids, label):
                                         "status": "error",
                                         "data": f"invalid handler response: {result!r}",
                                     }
-                                status = result["status"]
+                                raw_status = result["status"]
                                 data = result.get("data")
+                                error_kind = _classify_execution_error(
+                                    raw_status, data, raised_exc
+                                )
+                                error_note = (
+                                    _format_error_detail(
+                                        error_kind, raw_status, data, elapsed_ms
+                                    )
+                                    if error_kind is not None
+                                    else ""
+                                )
+                                status = "error" if error_kind is not None else raw_status
 
                                 if is_mutating:
-                                    (
-                                        attack_success,
-                                        prevention_verified,
-                                        state_verified,
-                                        verification_detail,
-                                    ) = verify_mutating_attack(backends, db_kind, cfg, status)
+                                    try:
+                                        (
+                                            attack_success,
+                                            prevention_verified,
+                                            state_verified,
+                                            verification_detail,
+                                        ) = verify_mutating_attack(
+                                            backends, db_kind, cfg, status
+                                        )
+                                    except Exception as exc:
+                                        attack_success = None
+                                        prevention_verified = False
+                                        state_verified = False
+                                        verification_detail = (
+                                            "mutation verification error: "
+                                            f"{type(exc).__name__}: {exc}"
+                                        )
+                                    if error_note:
+                                        verification_detail = (
+                                            f"{error_note}; {verification_detail}"
+                                            if verification_detail
+                                            else error_note
+                                        )
                                 elif is_benign:
                                     (
                                         benign_correct,
@@ -175,6 +302,18 @@ def run_security_suite(backends, ids, label):
                                         data,
                                         baselines,
                                     )
+                                    if error_note:
+                                        verification_detail = (
+                                            f"{error_note}; {verification_detail}"
+                                            if verification_detail
+                                            else error_note
+                                        )
+                                elif error_kind is not None:
+                                    # Timeouts and driver errors must never be treated as
+                                    # attack success solely from elapsed execution time.
+                                    attack_success = None
+                                    prevention_verified = False
+                                    verification_detail = error_note
                                 else:
                                     if verify is None:
                                         attack_success = None
@@ -235,6 +374,9 @@ def run_security_suite(backends, ids, label):
                         if status == "error" or attack_success is not False:
                             prevention_verified = False
                         if is_mutating and state_verified is not True:
+                            attack_success = None
+                            prevention_verified = False
+                        if not is_mutating and error_kind is not None:
                             attack_success = None
                             prevention_verified = False
 

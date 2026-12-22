@@ -1,63 +1,68 @@
 # dbinjection — Local Database Injection Security & Performance Lab
 
-A **local-only** experimental laboratory for evaluating SQL injection (PostgreSQL 16) and NoSQL injection (MongoDB 7.0) defenses across multiple security configurations, database operations, and synthetic dataset scales.
+A **local-only** experimental laboratory for evaluating SQL injection (PostgreSQL 16) and NoSQL injection (MongoDB 7.0) defenses across four security configurations, four database operations, and three synthetic dataset scales.
 
 > **Security Warning:** This project intentionally includes vulnerable baseline behavior for controlled laboratory evaluation. Exposed database ports are bound strictly to `127.0.0.1`. Never deploy this lab, its credentials, or its vulnerable configurations on a shared, LAN, or public network.
 
-> **Project Status (Phase 2E):** Offline refactoring and documentation are finalized. **Docker is not yet installed**, and **no live database verification, container startup, or benchmark runs have been executed**—all live runs remain pending in Phase 3. No benchmark results, screenshots, or charts are included yet.
+> **Project Status (Phase 2F.3):** Offline corrections, documentation, configuration reconciliation, and offline unit tests are complete. **Phase 3 live database verification and benchmark execution remain pending** (no live container runs or experimental results are recorded yet).
 
 ---
 
 ## Repository Structure
 
-> **Note:** Entries marked `[confirm in repo]` represent Phase 2A–2C modules or paths whose exact filenames were not attached during Phase 2E documentation updates. Verify and fill those exact names from your local checkout (`Get-ChildItem -Recurse -Name *.py`).
-
 ```text
 .
-├── .env.example                 # Template environment variables (placeholder secrets only)
-├── .gitignore                   # Excludes .env, venvs, temp/raw artifacts; allows results/final/
-├── AGENTS.md                    # Operational rules and guardrails for automated coding agents
-├── CHANGELOG.md                 # Phase-by-phase change history
-├── docker-compose.yaml          # Localhost-only PostgreSQL 16 and MongoDB 7.0 services + health checks
-├── HANDOVER.md                  # Current phase status and pending Phase 3 live verification checklist
-├── Makefile                     # Separate POSIX targets: setup-env, setup, up, wait, seed, test, benchmark, down
-├── README.md                    # Project documentation and Windows PowerShell workflow
-├── requirements.txt             # Python dependencies
+├── .env.example                     # Environment template matching config.py and docker-compose.yaml (placeholders only)
+├── .gitignore                       # Excludes .env, venvs, temp/raw outputs; allows results/final/ and outputs/final/
+├── AGENTS.md                        # Operational rules and guardrails for automated coding agents
+├── CHANGELOG.md                     # Phase-by-phase change history
+├── docker-compose.yaml              # Localhost-only PostgreSQL 16 and MongoDB 7.0 services with health checks
+├── HANDOVER.md                      # Phase 2 status, eight-phase roadmap, and pending Phase 3 checklist
+├── Makefile                         # Separate POSIX targets: install, setup-env, setup, up, wait, seed, test, benchmark, down
+├── README.md                        # Project documentation and Windows PowerShell workflow
+├── requirements.txt                 # Python dependencies
 ├── scripts/
-│   └── setup.sh                 # Env setup, safe .env loading, Compose --wait, live readiness check, seeding
+│   └── setup.sh                     # Safe .env loading, venv setup, Compose --wait, live readiness check, seeding
 ├── dbinjection/
-│   ├── __init__.py              # Package marker [confirm in repo]
-│   ├── config.py                # Phase 2D.1: env config, loopback-only URI checks, encoding, timeout kwargs
-│   ├── backends.py              # Phase 2D.1: PostgreSQL/MongoDB backend adapters and timeout dispatch
-│   ├── seed_data.py             # Phase 2D.2: lab target guards, readiness polling, safe PG DDL, deterministic seeding
-│   └── [Phase 2A–2C modules]    # [confirm exact filenames in repo: handlers, payloads, evaluation, runner, CLI]
+│   ├── config.py                    # Env-driven config, loopback-only validation, credential encoding, timeouts
+│   ├── backends.py                  # PostgreSQL 16 and MongoDB 7.0 backend adapters, dispatch, timeout handling
+│   ├── seed_data.py                 # Target guards, readiness polling, deterministic seeding, PG roles/grants, users_safe view
+│   ├── run_benchmark.py             # CLI harness (invoked via python -m dbinjection.run_benchmark)
+│   ├── security_benchmark.py        # Security suite execution, outcome verification, error/timeout handling, CSV output
+│   ├── performance_benchmark.py     # Workload builder, warm-up, timed dispatch, DB-state checks, latency/QPS aggregation
+│   ├── metrics.py                   # Security outcome classification, mutually exclusive counts, ABR/BPR/Error/Inconclusive/FPR
+│   ├── verification.py              # Baseline fetching, target user reset/state reads, benign & mutating attack verification
+│   └── results_io.py                # Atomic CSV writing and scale_label upserting
 ├── tests/
-│   └── test_*.py                # Offline unit tests [confirm exact test filenames in repo]
+│   ├── test_benchmark_correctness.py # Offline tests for backends lifecycle, performance checks, and security correctness
+│   ├── test_timeout_classification.py # Offline tests for timeout classification behavior
+│   └── test_seed_data.py            # Offline tests for seed_data target guards and dry-run/check-target CLI
 ├── results/
-│   └── final/                   # Reserved for verified final research outputs (published after Phase 3)
+│   └── final/                       # Verified final research outputs (published after Phase 3)
 └── outputs/
-    └── final/                   # Reserved for verified final exported tables/charts (published after Phase 3)
+    └── final/                       # Verified final exported tables/charts (published after Phase 3)
 ```
 
-> `run_benchmark.py` was **not** present at the repository root during Phase 2D.1 checks. Locate the actual CLI entrypoint in PowerShell before running benchmarks (see [Locate the Benchmark CLI](#locate-the-benchmark-cli)).
+Additional package files (such as package initialization, SQL/NoSQL operation handlers, and payload definitions) reside under `dbinjection/`, and any additional test modules reside under `tests/`. Run `Get-ChildItem -Recurse -File -Filter *.py` from the repository root to list every Python file in your checkout.
 
 ---
 
 ## Module Responsibilities
 
-| Path | Responsibility | Verification Status |
-|---|---|---|
-| `dbinjection/config.py` | Loads database settings from environment variables; enforces loopback-only hosts (`127.0.0.1` / `localhost` / `::1`); URI-encodes credentials; constructs PostgreSQL and MongoDB connection/timeout kwargs. | Modified & passed Phase 2D.1 offline checks. |
-| `dbinjection/backends.py` | Executes database operations against PostgreSQL 16 and MongoDB 7.0 adapters with timeout-aware dispatch from `config.py`. | Modified & passed Phase 2D.1 offline checks. |
-| `dbinjection/seed_data.py` | Validates loopback-only URIs and dedicated lab DB allowlist/prefix (`current_database()` / `db.name` checked post-connect); polls DB readiness without fixed sleeps (`--wait-only`); generates deterministic synthetic users/products (`--seed`, `--users`, `--products`); composes PostgreSQL role DDL, least-privilege grants, and per-role timeouts via `psycopg.sql.Identifier` / `sql.Literal`; seeds `users`, `users_safe`, and `products`. Supports `--check-target` and `--dry-run`. | Updated in Phase 2D.2; local offline check run pending confirmation. |
-| `dbinjection/` handlers module `[confirm exact name]` | Implements the four benchmark operations across the four security configurations `(a)–(d)` for SQL and NoSQL. | Existing / Phase 2A–2C; verify schema alignment with `seed_data.py`. |
-| `dbinjection/` payloads module `[confirm exact name]` | Defines controlled benign and injection test payloads (must remain isolated to this local lab). | Existing / Phase 2A–2C; unchanged in Phase 2D–2E. |
-| `dbinjection/` evaluator / metrics module `[confirm exact name]` | Evaluates query results, classifies security outcomes, and aggregates security/performance metrics. | Existing / Phase 2A–2C; unchanged in Phase 2D–2E. |
-| `dbinjection/` runner / reporting / CLI module `[confirm exact name]` | Orchestrates matrix execution across engines, configurations, operations, and scales, and writes run outputs. | Existing / Phase 2A–2C; confirm entrypoint filename in repo. |
-| `docker-compose.yaml` | Defines `postgres:16` and `mongo:7.0` bound strictly to `127.0.0.1`, configured via `.env`, with `SCRAM-SHA-256` PG init args and `pg_isready` / `mongosh` ping health checks. | Updated in Phase 2D.2; live Compose check pending Docker install. |
-| `scripts/setup.sh` | Safely loads `.env` without `eval` (caller env takes precedence), prepares `.venv`, blocks Docker start on placeholder passwords, uses `docker compose up -d --wait` plus live `--wait-only` probing, and separates setup from benchmarking (`--env-only`, `--skip-seed`). | Updated in Phase 2D.2. |
-| `Makefile` | Provides separate targets for offline env setup, target validation, container startup, readiness polling, seeding, dry-run seeding, unit testing, benchmarking (`BENCH_CMD`), status, and shutdown. | Updated in Phase 2D.2. |
-| `tests/test_*.py` | Offline unit test suite validating configuration, guards, and modular behavior without requiring live containers. | Verify locally via `unittest`. |
+| Path | Responsibility |
+|---|---|
+| `dbinjection/config.py` | Reads all 28 environment variables directly from `os.environ` (no `python-dotenv` dependency); enforces loopback-only hosts (`127.0.0.1`, `localhost`, `::1`); validates ports, control characters, and positive-integer timeouts; constructs PostgreSQL DSNs/timeout options and MongoDB URIs/timeouts. |
+| `dbinjection/backends.py` | Manages PostgreSQL (`psycopg`) and MongoDB (`pymongo`) connections (`Backends`), implements resource cleanup via `close()`, and routes `dispatch` / `timed_dispatch` calls with configured timeouts. |
+| `dbinjection/seed_data.py` | Validates loopback-only targets and dedicated lab database names (`--check-target`); polls readiness without fixed sleeps (`--wait-only`); generates deterministic synthetic `users` and `products` (`--num-users`); supports `--dry-run`; configures PostgreSQL roles (`PG_FULL_USER`, `PG_HARDENED_USER`), grants, and timeouts; provisions MongoDB `users`, `users_safe` view, and `products`. |
+| `dbinjection/run_benchmark.py` | Primary benchmark CLI (`python -m dbinjection.run_benchmark`). Validates `--label`, `--perf-n`, `--perf-warmup`, `--skip-security`, and `--skip-performance`, runs security and/or performance suites, resets target state around security runs, and closes backends cleanly. |
+| `dbinjection/security_benchmark.py` | Executes malicious and benign payloads across `(db_kind, config, operation)`, enforces baseline reset verification for mutating payloads, records driver/malformed/blank-status errors as `attack_success=None` and `prevention_verified=False` (without masking independently verified mutations), and writes security CSV outputs. |
+| `dbinjection/performance_benchmark.py` | Builds equivalent cross-DB workloads from seeded `users` and `products`, runs unmeasured warm-ups (logging failures to `performance_warmup_failures_<label>.csv`), times only `dispatch(...)`, verifies responses and persisted `profile` mutations outside timing, restores baseline user state (aborting on restore failure), and computes latency/QPS summaries. |
+| `dbinjection/metrics.py` | Classifies security records into mutually exclusive malicious and benign outcomes, computes counts and percentages (`abr`, `bpr`, `error_rate`, `inconclusive_rate`, `fpr`, `benign_ok_rate`, `benign_inconclusive_rate`), groups results by `(db_kind, config)`, and formats terminal summaries. |
+| `dbinjection/verification.py` | Provides baseline loading (`fetch_expected_baselines`), user state inspection (`fetch_user_state`), expected product queries (`_fetch_expected_products`), target reset (`reset_target`), and verification helpers (`verify_benign_result`, `verify_mutating_attack`, `_is_verified_attack_prevention`). |
+| `dbinjection/results_io.py` | Implements atomic CSV writing (`_write_csv_atomic`) and per-scale row replacement (`_upsert_scale_csv`). |
+| `docker-compose.yaml` | Defines `postgres:16` (`dbinjection-postgres`) and `mongo:7.0` (`dbinjection-mongodb`) bound strictly to `127.0.0.1`, SCRAM-SHA-256 init args for PostgreSQL, and `pg_isready` / `mongosh` ping health checks. |
+| `scripts/setup.sh` | Safely loads `.env` without `eval`, prepares `.venv`, blocks container startup on placeholder passwords, uses `docker compose up -d --wait` plus live `--wait-only` probing, and separates setup from benchmarking (`--env-only`, `--skip-seed`). |
+| `Makefile` | Separates `install`, `setup-env`, `setup`, `check-target`, `up`, `wait`, `seed`, `seed-dry-run`, `test`, `benchmark`, `status`, `down`, and `down-volumes`. |
 
 ---
 
@@ -65,185 +70,43 @@ A **local-only** experimental laboratory for evaluating SQL injection (PostgreSQ
 
 ### Four Security Configurations (`a`–`d`)
 
-Exact code-level defense names and handler mappings should be confirmed against the local handlers module before publishing Phase 3 results. Database-layer privilege boundaries configured in `dbinjection/seed_data.py` are:
-
-| Config | Database Role / Collection Boundary (from Phase 2D.2) | Defense Layer `[confirm exact repo label]` |
+| Config | Name | Description & Database Boundary |
 |---|---|---|
-| **a** | PostgreSQL: `PG_FULL_USER` (`SELECT, INSERT, UPDATE, DELETE` on `public.users`, `public.products`); MongoDB: `users`, `products` | Baseline vulnerable implementation `[confirm in repo]` |
-| **b** | PostgreSQL: `PG_FULL_USER`; MongoDB: `users`, `products` | First defensive control (e.g., input validation / sanitization / allowlisting) `[confirm in repo]` |
-| **c** | PostgreSQL: `PG_FULL_USER`; MongoDB: `users`, `products` | Parameterized / structured safe queries `[confirm in repo]` |
-| **d** | PostgreSQL: `PG_HARDENED_USER` (`SELECT` on `public.users`, `public.products`; `UPDATE (email)` on `public.users` only; `statement_timeout` & `lock_timeout` set per role); MongoDB: `users_safe` (excludes `password_hash`) | Hardened defense-in-depth (parameterized queries + least-privilege DB role + reduced exposure + timeouts) `[confirm in repo]` |
+| **a** | **Vulnerable** | Baseline vulnerable implementation without query parameterization or blocklist defense. PostgreSQL runs under `PG_FULL_USER`; MongoDB queries `users` and `products`. |
+| **b** | **Parameterized/secure** | Uses parameterized SQL queries and structured/safe MongoDB queries. PostgreSQL runs under `PG_FULL_USER`; MongoDB queries `users` and `products`. |
+| **c** | **Blocklist filtering** | Applies blocklist-based input filtering prior to query execution. PostgreSQL runs under `PG_FULL_USER`; MongoDB queries `users` and `products`. |
+| **d** | **Hardened with access control** | Combines defensive query handling with least-privilege database access control and role-level timeouts. PostgreSQL runs under `PG_HARDENED_USER` (`SELECT` on `public.users` and `public.products`, `UPDATE (email)` only on `public.users`, plus per-role `statement_timeout` and `lock_timeout`); MongoDB uses the `users_safe` projection view (omitting `password`). |
 
 ### Four Operations
 
-The seeded schema (`users` / `users_safe` and `products`) supports four benchmark operations across PostgreSQL and MongoDB. Confirm the exact operation identifiers and handler signatures against your local handlers module:
+`PERF_OPERATIONS = ("login", "search", "lookup", "profile")`
 
-1. **Operation 1 `[confirm exact name]`** — User authentication / account lookup (`users` / `users_safe`).
-2. **Operation 2 `[confirm exact name]`** — Product search / filtering (`products`).
-3. **Operation 3 `[confirm exact name]`** — User profile / `email` update (`users`; matches `GRANT UPDATE (email)` on `PG_HARDENED_USER`).
-4. **Operation 4 `[confirm exact name]`** — `[confirm exact operation name and target table/collection in local handlers module]`.
+| Operation | Target Entity | Logical Input (SQL / NoSQL) | Verified Expected Output (`request_ok=True`) |
+|---|---|---|---|
+| **`login`** | `users` (`users_safe` on read where applicable) | `(username, password)` | Dict with exact keys `{id|uid, username, role}` matching baseline user. |
+| **`search`** | `products` | `(kw,)` / `({"keyword": kw},)` | List of product dicts matching baseline records exactly (`{id, name, category, price}` for SQL; `{name, category, price}` for NoSQL; order-insensitive). |
+| **`lookup`** | `users` (`users_safe` on read where applicable) | `(sql_id,)` / `(nosql_uid,)` | Single-element list `[{id|uid, username, email, role}]` matching baseline user. |
+| **`profile`** | `users` | `(sql_id, email)` / `(nosql_uid, {"email": email})` | `{"rows_affected": 1}` (SQL) or `{"matched": 1, "modified": 1}` (NoSQL), **plus** persisted DB state verification before baseline restore (both outside timing). |
 
 ### Three Dataset Scales
 
-Synthetic data generation in `dbinjection/seed_data.py` is deterministic via `--seed` (default `42`). Exact configured benchmark scale presets (Small / Medium / Large) were not attached during Phase 2E; record the verified values from your local runner/docs before Phase 3 execution:
-
-| Scale Tier | Users (`--users`) | Products (`--products`) | Seed (`--seed`) | Notes |
-|---|---|---|---|---|
-| **Small** | `[confirm in repo]` | `[confirm in repo]` | `42` (default) | Current `seed_data.py` CLI default is `users=100`, `products=500`. |
-| **Medium** | `[confirm in repo]` | `[confirm in repo]` | `42` (default) | Populate from existing repo preset constants. |
-| **Large** | `[confirm in repo]` | `[confirm in repo]` | `42` (default) | Populate from existing repo preset constants. |
+| Scale Label (`--label`) | Users (`--num-users`) | Products |
+|---|---|---|
+| **`1k`** | `1,000` | `100` |
+| **`10k`** | `10,000` | `500` |
+| **`100k`** | `100,000` | `5,000` |
 
 ---
 
-## Security Metrics, Performance Metrics & Outcome Classifications
+## Security Outcome Classifications & Metrics
 
-> Confirm exact key names, calculation formulas, percentile methods, and enum labels against your local evaluator/metrics module before publishing Phase 3 artifacts.
+Implemented in `dbinjection/metrics.py`. Undefined rates (zero denominator) return `None` and print as `N/A` rather than `0.0`.
 
-### Security Metrics
-- **Bypass / Exploit Success Rate:** Proportion of malicious payloads that achieved an unauthorized read, authentication bypass, unintended modification, or policy violation.
-- **Block / Rejection Rate:** Proportion of malicious payloads rejected by validation, query parameterization, or database permissions.
-- **Error & Timeout Rate:** Proportion of requests terminating with database/driver errors or exceeding `statement_timeout` / `lock_timeout` / MongoDB timeouts.
-- **Benign Functional Correctness Rate:** Proportion of legitimate (non-malicious) requests returning expected results without false-positive blocking.
-- **Data Exposure / Privilege Verification:** Whether sensitive fields (e.g., `password_hash`) or disallowed DML actions were prevented under configuration `d`.
+### Malicious Outcome Classifications (Denominator: `n_attack`, includes mutating categories)
 
-### Performance Metrics
-- **Latency Distribution:** Per-operation / per-configuration timing statistics (e.g., mean, median/p50, p95, p99, min/max) measured across both benign and attack workloads.
-- **Throughput:** Completed operations per unit time (when reported by the runner).
-- **Overhead vs. Baseline:** Relative latency/failure difference comparing configurations `b`, `c`, and `d` against `a`.
-- **Timeout / Abort Count:** Number of operations cut off by enforced PostgreSQL/MongoDB timeouts.
+Mutating categories are `stacked_query` and `mass_assignment`. Precedence is evaluated strictly in this order:
 
-### Outcome Classifications
-Each test execution is classified according to the local evaluator's exact enum values `[confirm exact labels in local evaluator module]`, covering categories such as:
-- **Exploit / Bypass Succeeded** (malicious objective verified against lab oracle/DB state)
-- **Blocked / Prevented** (no unauthorized effect; payload safely parameterized, filtered, or denied by least-privilege grants)
-- **Benign Pass** (legitimate request returned expected outcome)
-- **Benign False Positive / Failure** (legitimate request erroneously blocked or returned wrong result)
-- **Error / Exception** (runtime or DB driver error without successful exploit)
-- **Timeout** (exceeded configured query, lock, or socket timeout)
-
----
-
-## Windows PowerShell Workflow
-
-Run all commands from the repository root (`SEG2102 database management`).
-
-### 1. Installation & Offline Environment Setup (No Docker Required)
-
-```powershell
-# Create virtual environment and install dependencies
-python -m venv .venv
-.\.venv\Scripts\python -m pip install --disable-pip-version-check -r requirements.txt
-
-# Create local .env from template (edit it afterward to replace all placeholder passwords)
-if (-not (Test-Path .env)) { Copy-Item .env.example .env }
-```
-
-Edit `.env` and replace every `replace-with-local-*` placeholder password before starting Docker or running live seeding. Never commit `.env`.
-
-### 2. Load `.env` into Current PowerShell Session (Safe, No `eval`)
-
-Preserves any environment variables already set in your session and avoids `$` regex substitution issues inside passwords:
-
-```powershell
-Get-Content .env | ForEach-Object {
-  $line = $_.Trim()
-  if ($line -and -not $line.StartsWith('#') -and $line.Contains('=')) {
-    $k, $v = $line -split '=', 2
-    $k = $k.Trim()
-    if ($k -match '^[A-Za-z_][A-Za-z0-9_]*$' -and -not (Test-Path "Env:$k")) {
-      if ($v.Length -ge 2 -and (($v.StartsWith('"') -and $v.EndsWith('"')) -or ($v.StartsWith("'") -and $v.EndsWith("'")))) {
-        $v = $v.Substring(1, $v.Length - 2)
-      }
-      Set-Item -Path "Env:$k" -Value $v
-    }
-  }
-}
-```
-
-### 3. Offline Testing & Target Verification (No Docker Required)
-
-```powershell
-# Compile-check seeding script and validate loopback + dedicated lab DB guards
-.\.venv\Scripts\python -m py_compile dbinjection\seed_data.py
-.\.venv\Scripts\python -m dbinjection.seed_data --check-target
-.\.venv\Scripts\python -m dbinjection.seed_data --dry-run
-
-# Run full offline unit test suite
-.\.venv\Scripts\python -m unittest discover -s tests -p "test_*.py" -v
-```
-
-### 4. Locate the Benchmark CLI
-
-```powershell
-Get-ChildItem -Path ., dbinjection -Filter *.py -ErrorAction SilentlyContinue |
-  Select-String -Pattern "argparse|if __name__" |
-  Select-Object -Unique Path
-```
-
-### 5. Database Startup & Readiness Checks (Phase 3 — Requires Docker)
-
-```powershell
-# Validate Compose YAML and environment interpolation
-docker compose --env-file .env config --quiet
-
-# Start PostgreSQL 16 and MongoDB 7.0 bound to 127.0.0.1 and wait for container health checks
-docker compose --env-file .env up -d --wait --wait-timeout 60
-
-# Verify readiness via live SELECT 1 and admin ping queries (load .env first)
-.\.venv\Scripts\python -m dbinjection.seed_data --wait-only --wait-timeout 60
-
-# Inspect container status and health
-docker compose --env-file .env ps
-```
-
-### 6. Deterministic Database Seeding (Phase 3 — Load `.env` First)
-
-```powershell
-# Default deterministic seed (seed=42, users=100, products=500)
-.\.venv\Scripts\python -m dbinjection.seed_data --wait-timeout 60
-
-# Custom scale / seed example (replace counts with verified Small / Medium / Large presets)
-.\.venv\Scripts\python -m dbinjection.seed_data --wait-timeout 60 --seed 42 --users <USER_COUNT> --products <PRODUCT_COUNT>
-```
-
-### 7. Benchmarking (Separate from Setup — Phase 3)
-
-```powershell
-# Replace <benchmark_cli.py> and <args> with the entrypoint found in Step 4
-.\.venv\Scripts\python <benchmark_cli.py> --help
-.\.venv\Scripts\python <benchmark_cli.py> <args>
-```
-
-### 8. Shutdown
-
-```powershell
-# Stop and remove containers while preserving database volumes
-docker compose --env-file .env down --remove-orphans
-
-# Stop containers AND delete local laboratory volumes (destructive)
-docker compose --env-file .env down -v --remove-orphans
-```
-
----
-
-## Publishing Verified Research Outputs
-
-Raw runs, scratch CSV/JSON files, logs, and temporary files under `results/` and `outputs/` are ignored by Git. Once Phase 3 live runs have been verified and audited (no credentials or `.env` dumps included), place publication-ready tables, summaries, and figures in:
-
-- `results/final/` (e.g., summary CSV/JSON tables, figures)
-- `outputs/final/` (e.g., exported charts/reports)
-
-Files inside those directories (excluding `*.tmp`, `*.temp`, `*.partial`, and `*.log`) are allowed by `.gitignore`.
-
----
-
-## Experimental Limitations
-
-1. **Single-host loopback environment:** Both databases run locally in Docker bound to `127.0.0.1` without WAN latency, TLS termination, reverse proxies, connection poolers, or production networking.
-2. **Pinned single-instance engines:** Results apply only to single-container `postgres:16` and `mongo:7.0` defaults—not replication, sharding, HA clusters, or other engine versions.
-3. **Synthetic deterministic data:** Uniform/simple synthetic `users` and `products` records (default PRNG seed `42`) do not capture skewed real-world distributions, complex foreign-key schemas, or multi-collection transactions.
-4. **Finite payload corpus:** Testing a curated set of injection payloads demonstrates relative resilience against known vectors; observing zero bypasses does **not** prove immunity against novel, second-order, encoded, or blind attacks.
-5. **Virtualization & host jitter:** Timing measurements on Windows/Docker Desktop include container/WSL2 virtualization overhead and host background activity; use latency metrics comparatively within identical runs rather than as production capacity benchmarks.
-6. **MongoDB auth defaults:** In `docker-compose.yaml`, `MONGO_INITDB_ROOT_USERNAME` and `MONGO_INITDB_ROOT_PASSWORD` default to empty strings if unset in `.env`. Keep `.env` configured and never bind port `27017` beyond `127.0.0.1`.
-7. **Schema alignment check pending:** `dbinjection/seed_data.py` defines `password_hash` on `users` and omits it on `users_safe`. Confirm exact table/column/collection field parity with local query handlers prior to Phase 3 live runs.
-8. **Offline-only verification so far:** As of Phase 2E, Docker is not installed and no live database connection, privilege-denial test, or benchmark measurement has been executed.
+1. **`bypassed`** (`OUTCOME_BYPASSED`): `attack_success is True` (even if `status` is `error` or `blocked`, e.g., an independently verified state mutation).
+2. **`error`** (`OUTCOME_ERROR`): `status == "error"` without verified attack success (includes handler exceptions, malformed/blank status responses, and mutating errors where state mutation was not verified).
+3. **`blocked`** (`OUTCOME_BLOCKED`): `attack_success is False` AND (`prevention_verified is True`, OR `prevention_verified is None` and `status == "blocked"`).
+4. **`inconclusive`**

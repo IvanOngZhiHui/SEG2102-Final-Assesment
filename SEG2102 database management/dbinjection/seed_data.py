@@ -1,6 +1,5 @@
 """Deterministic local-only database readiness checks, role setup, and seeding."""
 import argparse
-import hashlib
 import math
 import random
 import re
@@ -15,11 +14,27 @@ from pymongo import MongoClient
 from dbinjection import config
 
 DEFAULT_SEED = 42
-DEFAULT_USER_COUNT = 100
-DEFAULT_PRODUCT_COUNT = 500
+DATASET_SCALES = (1_000, 10_000, 100_000)
+DEFAULT_USER_COUNT = DATASET_SCALES[0]
+DEFAULT_PRODUCT_MIN = 100
+USERS_PER_PRODUCT_RATIO = 20
+BATCH_SIZE = 5_000
+
 DEFAULT_WAIT_TIMEOUT_S = 60
 DEFAULT_WAIT_INTERVAL_S = 0.5
 MAX_WAIT_INTERVAL_S = 2.0
+
+# Synthetic laboratory credentials (verify exact values against pre-2D.2 seed_data.py / payloads).
+DEFAULT_ADMIN_USERNAME = "admin"
+DEFAULT_ADMIN_PASSWORD = "admin_password"
+DEFAULT_ADMIN_EMAIL = "admin@lab.local"
+DEFAULT_USER_PASSWORD_PREFIX = "password_"
+
+PG_USERS_COLUMNS = ("id", "username", "password", "email", "role")
+PG_PRODUCTS_COLUMNS = ("id", "name", "category", "price", "description")
+MONGO_USERS_FIELDS = ("uid", "username", "password", "email", "role")
+USERS_SAFE_VIEW_NAME = "users_safe"
+USERS_SAFE_VIEW_PIPELINE = ({"$project": {"password": 0}},)
 
 _ALLOWED_LAB_DB_EXACT = frozenset(
     {"dbinjection_lab", "dbinjection", "dbinjection_test"}
@@ -46,30 +61,6 @@ _PG_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,62}$")
 _PLACEHOLDER_PREFIX = "replace-with-local-"
 _CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
 
-_PRODUCT_ADJECTIVES = (
-    "Compact",
-    "Durable",
-    "Ergonomic",
-    "Modular",
-    "Portable",
-    "Precision",
-    "Quiet",
-    "Reinforced",
-    "Slim",
-    "Wireless",
-)
-_PRODUCT_NOUNS = (
-    "Adapter",
-    "Backpack",
-    "Charger",
-    "Dock",
-    "Headset",
-    "Keyboard",
-    "Lamp",
-    "Monitor",
-    "Mouse",
-    "Stand",
-)
 _PRODUCT_CATEGORIES = (
     "accessories",
     "audio",
@@ -95,6 +86,12 @@ def _positive_int(value: str | int, label: str) -> int:
     if parsed < 1:
         raise ValueError(f"{label} must be >= 1, got {parsed}")
     return parsed
+
+
+def default_product_count(num_users: int) -> int:
+    """Return the original default product count: max(100, num_users // 20)."""
+    total_users = _positive_int(num_users, "num_users")
+    return max(DEFAULT_PRODUCT_MIN, total_users // USERS_PER_PRODUCT_RATIO)
 
 
 def validate_pg_identifier(name: str, label: str = "identifier") -> str:
@@ -225,69 +222,99 @@ def validate_lab_targets(*, require_real_passwords: bool = True) -> dict:
     }
 
 
-def _hash_lab_password(raw_password: str) -> str:
-    return hashlib.sha256(f"dbinjection-lab:{raw_password}".encode("utf-8")).hexdigest()
+def _iter_batches(items: list, batch_size: int = BATCH_SIZE):
+    size = _positive_int(batch_size, "batch_size")
+    for start in range(0, len(items), size):
+        yield items[start : start + size]
 
 
 def generate_users(
-    count: int = DEFAULT_USER_COUNT, seed: int = DEFAULT_SEED
+    num_users: int = DEFAULT_USER_COUNT, seed: int = DEFAULT_SEED
 ) -> list[dict]:
-    """Generate deterministic synthetic user records for SQL and MongoDB."""
-    total = _positive_int(count, "user count")
-    rng = random.Random(int(seed))
-    users: list[dict] = []
-    for idx in range(1, total + 1):
-        if idx == 1:
-            username = "perf_user"
-            email = "perf_user@lab.local"
-            role = "user"
-        elif idx == 2:
-            username = "lab_admin_account"
-            email = "lab_admin@lab.local"
-            role = "admin"
-        else:
-            token = rng.randint(1000, 9999)
-            username = f"user_{idx:04d}_{token}"
-            email = f"user_{idx:04d}@lab.local"
-            role = "user"
+    """Generate deterministic synthetic user fixtures compatible with PG and MongoDB."""
+    total = _positive_int(num_users, "num_users")
+    _ = int(seed)
+    users: list[dict] = [
+        {
+            "id": 1,
+            "username": DEFAULT_ADMIN_USERNAME,
+            "password": DEFAULT_ADMIN_PASSWORD,
+            "email": DEFAULT_ADMIN_EMAIL,
+            "role": "admin",
+        }
+    ]
+    for idx in range(1, total):
         users.append(
             {
-                "uid": idx,
-                "username": username,
-                "password_hash": _hash_lab_password(f"lab-user-pass-{idx:04d}-{seed}"),
-                "email": email,
-                "role": role,
+                "id": idx + 1,
+                "username": f"user_{idx}",
+                "password": f"{DEFAULT_USER_PASSWORD_PREFIX}{idx}",
+                "email": f"user_{idx}@lab.local",
+                "role": "user",
             }
         )
     return users
 
 
+def to_pg_user_rows(users: list[dict]) -> list[tuple]:
+    """Project canonical user fixtures into PostgreSQL (id, username, password, email, role) tuples."""
+    return [
+        (u["id"], u["username"], u["password"], u["email"], u["role"])
+        for u in users
+    ]
+
+
+def to_mongo_user_docs(users: list[dict]) -> list[dict]:
+    """Project canonical user fixtures into MongoDB documents using uid and password."""
+    return [
+        {
+            "uid": u["id"],
+            "username": u["username"],
+            "password": u["password"],
+            "email": u["email"],
+            "role": u["role"],
+        }
+        for u in users
+    ]
+
+
 def generate_products(
-    count: int = DEFAULT_PRODUCT_COUNT, seed: int = DEFAULT_SEED
+    num_products: int | None = None,
+    seed: int = DEFAULT_SEED,
+    *,
+    num_users: int = DEFAULT_USER_COUNT,
 ) -> list[dict]:
-    """Generate deterministic synthetic product records with finite prices."""
-    total = _positive_int(count, "product count")
+    """Generate deterministic synthetic product fixtures named Product 0, Product 1, etc."""
+    total = (
+        default_product_count(num_users)
+        if num_products is None
+        else _positive_int(num_products, "num_products")
+    )
     rng = random.Random(int(seed) + 10007)
     products: list[dict] = []
-    for idx in range(1, total + 1):
-        adj = _PRODUCT_ADJECTIVES[rng.randrange(len(_PRODUCT_ADJECTIVES))]
-        noun = _PRODUCT_NOUNS[rng.randrange(len(_PRODUCT_NOUNS))]
+    for idx in range(total):
         category = _PRODUCT_CATEGORIES[rng.randrange(len(_PRODUCT_CATEGORIES))]
         price = round(rng.uniform(5.0, 499.99), 2)
         if not math.isfinite(price):
             raise ValueError(f"Generated non-finite price for product {idx}")
         products.append(
             {
-                "id": idx,
-                "name": f"{adj} {noun} {idx:03d}",
+                "id": idx + 1,
+                "name": f"Product {idx}",
                 "category": category,
                 "price": price,
-                "description": (
-                    f"Synthetic {category} item {idx:03d} ({adj.lower()} {noun.lower()})."
-                ),
+                "description": f"Synthetic {category} item for Product {idx}.",
             }
         )
     return products
+
+
+def to_pg_product_rows(products: list[dict]) -> list[tuple]:
+    """Project product fixtures into PostgreSQL (id, name, category, price, description) tuples."""
+    return [
+        (p["id"], p["name"], p["category"], p["price"], p["description"])
+        for p in products
+    ]
 
 
 def compose_pg_role_upsert_sql(
@@ -470,6 +497,40 @@ def wait_for_databases(targets: dict, timeout_s: int = DEFAULT_WAIT_TIMEOUT_S) -
     wait_for_mongo(targets["mongo_uri"], timeout_s=timeout_s)
 
 
+def _ensure_pg_users_schema(cur) -> None:
+    """Drop and recreate public.users only if an incompatible Phase 2D.2 schema is present."""
+    cur.execute(
+        """
+        SELECT column_name
+        FROM information_schema.columns
+        WHERE table_schema = 'public' AND table_name = 'users'
+        """
+    )
+    existing_cols = {row[0] for row in cur.fetchall()}
+    required_cols = set(PG_USERS_COLUMNS)
+    if existing_cols and (
+        "uid" in existing_cols
+        or "password_hash" in existing_cols
+        or not required_cols.issubset(existing_cols)
+    ):
+        cur.execute("DROP TABLE public.users")
+
+
+def _sync_pg_identity_sequence(cur, table_name: str) -> None:
+    schema_name, rel_name = table_name.split(".")
+    cur.execute("SELECT pg_get_serial_sequence(%s, 'id')", (table_name,))
+    seq_row = cur.fetchone()
+    if seq_row and seq_row[0]:
+        tbl_ident = sql.Identifier(schema_name, rel_name)
+        cur.execute(
+            sql.SQL(
+                "SELECT setval(%s, COALESCE((SELECT MAX(id) FROM {tbl}), 1), "
+                "(SELECT COUNT(*) > 0 FROM {tbl}))"
+            ).format(tbl=tbl_ident),
+            (seq_row[0],),
+        )
+
+
 def seed_postgres(targets: dict, users: list[dict], products: list[dict]) -> None:
     """Create schema, seed deterministic rows, and apply safe role/grant DDL."""
     conn = None
@@ -488,12 +549,13 @@ def seed_postgres(targets: dict, users: list[dict], products: list[dict]) -> Non
                 )
 
             with conn.transaction():
+                _ensure_pg_users_schema(cur)
                 cur.execute(
                     """
                     CREATE TABLE IF NOT EXISTS public.users (
-                        uid INTEGER PRIMARY KEY,
+                        id INTEGER GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
                         username TEXT UNIQUE NOT NULL,
-                        password_hash TEXT NOT NULL,
+                        password TEXT NOT NULL,
                         email TEXT NOT NULL,
                         role TEXT NOT NULL DEFAULT 'user'
                     )
@@ -502,7 +564,7 @@ def seed_postgres(targets: dict, users: list[dict], products: list[dict]) -> Non
                 cur.execute(
                     """
                     CREATE TABLE IF NOT EXISTS public.products (
-                        id INTEGER PRIMARY KEY,
+                        id INTEGER GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
                         name TEXT NOT NULL,
                         category TEXT NOT NULL,
                         price NUMERIC(10, 2) NOT NULL CHECK (price >= 0),
@@ -511,26 +573,29 @@ def seed_postgres(targets: dict, users: list[dict], products: list[dict]) -> Non
                     """
                 )
                 cur.execute("TRUNCATE TABLE public.users, public.products RESTART IDENTITY")
-                cur.executemany(
-                    """
-                    INSERT INTO public.users (uid, username, password_hash, email, role)
-                    VALUES (%s, %s, %s, %s, %s)
-                    """,
-                    [
-                        (u["uid"], u["username"], u["password_hash"], u["email"], u["role"])
-                        for u in users
-                    ],
-                )
-                cur.executemany(
-                    """
-                    INSERT INTO public.products (id, name, category, price, description)
-                    VALUES (%s, %s, %s, %s, %s)
-                    """,
-                    [
-                        (p["id"], p["name"], p["category"], p["price"], p["description"])
-                        for p in products
-                    ],
-                )
+
+                user_rows = to_pg_user_rows(users)
+                for batch in _iter_batches(user_rows):
+                    cur.executemany(
+                        """
+                        INSERT INTO public.users (id, username, password, email, role)
+                        VALUES (%s, %s, %s, %s, %s)
+                        """,
+                        batch,
+                    )
+
+                product_rows = to_pg_product_rows(products)
+                for batch in _iter_batches(product_rows):
+                    cur.executemany(
+                        """
+                        INSERT INTO public.products (id, name, category, price, description)
+                        VALUES (%s, %s, %s, %s, %s)
+                        """,
+                        batch,
+                    )
+
+                _sync_pg_identity_sequence(cur, "public.users")
+                _sync_pg_identity_sequence(cur, "public.products")
 
             for role_name, role_password in (
                 (targets["full_role"], config.PG_FULL_PASSWORD),
@@ -560,8 +625,24 @@ def seed_postgres(targets: dict, users: list[dict], products: list[dict]) -> Non
             conn.close()
 
 
+def ensure_users_safe_view(db) -> None:
+    """Create or replace users_safe as a MongoDB projection view excluding password."""
+    existing_names = set(db.list_collection_names())
+    if USERS_SAFE_VIEW_NAME in existing_names:
+        db.drop_collection(USERS_SAFE_VIEW_NAME)
+    pipeline = [
+        {"$project": dict(stage["$project"])}
+        for stage in USERS_SAFE_VIEW_PIPELINE
+    ]
+    db.create_collection(
+        USERS_SAFE_VIEW_NAME,
+        viewOn="users",
+        pipeline=pipeline,
+    )
+
+
 def seed_mongo(targets: dict, users: list[dict], products: list[dict]) -> None:
-    """Seed users, users_safe (no password hashes), and products collections."""
+    """Seed users and products collections and recreate users_safe as a projection view."""
     client = None
     try:
         client = MongoClient(targets["mongo_uri"], **config.build_mongo_client_kwargs())
@@ -572,32 +653,22 @@ def seed_mongo(targets: dict, users: list[dict], products: list[dict]) -> None:
                 f"validated lab target {targets['mongo_db']!r}; aborting seed."
             )
 
-        safe_users = [
-            {
-                "uid": u["uid"],
-                "username": u["username"],
-                "email": u["email"],
-                "role": u["role"],
-            }
-            for u in users
-        ]
-
         db.users.delete_many({})
-        db.users_safe.delete_many({})
         db.products.delete_many({})
 
-        if users:
-            db.users.insert_many([dict(u) for u in users])
-            db.users_safe.insert_many(safe_users)
-        if products:
-            db.products.insert_many([dict(p) for p in products])
+        mongo_users = to_mongo_user_docs(users)
+        for batch in _iter_batches(mongo_users):
+            db.users.insert_many(batch)
+        for batch in _iter_batches([dict(p) for p in products]):
+            db.products.insert_many(batch)
 
         db.users.create_index("uid", unique=True)
         db.users.create_index("username", unique=True)
-        db.users_safe.create_index("uid", unique=True)
-        db.users_safe.create_index("username", unique=True)
         db.products.create_index("id", unique=True)
         db.products.create_index("name")
+
+        # users_safe must be a projection view on users (never a populated collection or indexed).
+        ensure_users_safe_view(db)
     finally:
         if client is not None:
             client.close()
@@ -638,16 +709,21 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Deterministic PRNG seed for synthetic data generation.",
     )
     parser.add_argument(
+        "--num-users",
         "--users",
+        dest="num_users",
         type=int,
         default=DEFAULT_USER_COUNT,
-        help="Number of synthetic users to generate.",
+        help=(
+            "Number of synthetic users to generate "
+            f"(benchmark scales: {', '.join(f'{n:,}' for n in DATASET_SCALES)})."
+        ),
     )
     parser.add_argument(
         "--products",
         type=int,
-        default=DEFAULT_PRODUCT_COUNT,
-        help="Number of synthetic products to generate.",
+        default=None,
+        help="Number of synthetic products to generate (default: max(100, num_users // 20)).",
     )
     return parser.parse_args(argv)
 
@@ -657,6 +733,12 @@ def main(argv: list[str] | None = None) -> int:
     offline_mode = args.check_target or args.dry_run
     targets = validate_lab_targets(require_real_passwords=not offline_mode)
     wait_timeout = _positive_int(args.wait_timeout, "--wait-timeout")
+    num_users = _positive_int(args.num_users, "--num-users")
+    num_products = (
+        default_product_count(num_users)
+        if args.products is None
+        else _positive_int(args.products, "--products")
+    )
 
     if args.check_target:
         print(
@@ -666,8 +748,8 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.dry_run:
-        users = generate_users(args.users, args.seed)
-        products = generate_products(args.products, args.seed)
+        users = generate_users(num_users, args.seed)
+        products = generate_products(num_products, args.seed)
         for role_name, role_pw in (
             (targets["full_role"], config.PG_FULL_PASSWORD),
             (targets["hardened_role"], config.PG_HARDENED_PASSWORD),
@@ -687,8 +769,8 @@ def main(argv: list[str] | None = None) -> int:
             lock_timeout_ms=config.PG_LOCK_TIMEOUT_MS,
         )
         print(
-            f"Dry run OK: users={len(users)}, products={len(products)}, "
-            f"seed={args.seed}, grant_statements={len(grants)}, "
+            f"Dry run OK: num_users={len(users)}, num_products={len(products)}, "
+            f"seed={args.seed}, users_safe=view, grant_statements={len(grants)}, "
             f"pg_db={targets['pg_db']}, mongo_db={targets['mongo_db']}"
         )
         return 0
@@ -698,13 +780,13 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Databases ready: pg_db={targets['pg_db']}, mongo_db={targets['mongo_db']}")
         return 0
 
-    users = generate_users(args.users, args.seed)
-    products = generate_products(args.products, args.seed)
+    users = generate_users(num_users, args.seed)
+    products = generate_products(num_products, args.seed)
     seed_postgres(targets, users, products)
     seed_mongo(targets, users, products)
     print(
-        f"Seeding complete: users={len(users)}, products={len(products)}, "
-        f"seed={args.seed}, pg_db={targets['pg_db']}, mongo_db={targets['mongo_db']}"
+        f"Seeding complete: num_users={len(users)}, num_products={len(products)}, "
+        f"seed={args.seed}, users_safe=view, pg_db={targets['pg_db']}, mongo_db={targets['mongo_db']}"
     )
     return 0
 
