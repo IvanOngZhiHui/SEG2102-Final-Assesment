@@ -1,3 +1,15 @@
+# Changelog
+
+## Phase 1 — Repository Organization
+
+- Organized flat scripts into the `dbinjection/` Python package (`config.py`, `handlers.py`, `payloads.py`, `seed_data.py`, `run_benchmark.py`).
+- Centralized PostgreSQL/MongoDB connection settings and paths in `dbinjection/config.py` with `.env.example`.
+- Extracted payload definitions into `dbinjection/payloads.py` without modifying payload contents or verification logic.
+- Moved offline checks to `tests/test_offline_mongo.py` and `tests/test_offline_sql_strings.py`, and moved `setup.sh` to `scripts/setup.sh`.
+- Added repository scaffolding (`pyproject.toml`, `requirements.txt`, `Makefile`, `README.md`, `AGENTS.md`, `HANDOVER.md`, `.gitignore`).
+
+---
+
 # What changed from the original Gemini-generated files
 
 ## The bug fix
@@ -53,13 +65,10 @@ this).
 
 ## Verified without a live Postgres/MongoDB
 
-`_offline_check_mongo.py` and `_offline_check_sql_strings.py` (prefixed
-with `_` so they're obviously not part of the deliverable) exercise the
-handler logic above using `mongomock` and a fake cursor, respectively.
-They're optional — useful for confirming the logic on a machine without
-Docker running yet — not required for your submission or your report.
-Run them with `python _offline_check_mongo.py` and
-`python _offline_check_sql_strings.py`; both should print all-`PASS`.
+`tests/test_offline_mongo.py` and `tests/test_offline_sql_strings.py` exercise
+the handler logic above using `mongomock` and a fake cursor, respectively.
+Run them with `python -m tests.test_offline_mongo` and
+`python -m tests.test_offline_sql_strings`; both should print all-`PASS`.
 
 ## Deliberately left unchanged (say this in your Limitations)
 
@@ -67,14 +76,9 @@ Run them with `python _offline_check_mongo.py` and
   comparison here is about query-construction technique (concatenation vs.
   parameterization vs. filtering vs. allow-listing), not credential
   storage, so this was a scope call to avoid a larger rewrite under your
-  deadline. If you'd rather add bcrypt hashing for configs B/D, say so and
-  it can be added — it would need `seed_data.py` to compute hashes (reuse
-  one hash for all synthetic users, since bcrypt is deliberately slow and
-  recomputing it 100,000 times takes a long time for no benefit, as all
-  synthetic users share the same password anyway).
+  deadline.
 - **No MongoDB `--auth`.** Config D's Mongo side enforces access control
   at the application layer (type/field checks) plus a projection view,
   not true database-level RBAC. This asymmetry between Postgres's mature
   column-level grants and MongoDB Community's weaker out-of-the-box
-  access control is itself a legitimate, citable comparative finding —
-  mention it explicitly rather than treating it as an oversight.
+  access control is itself a legitimate, citable comparative finding.
