@@ -1,84 +1,48 @@
 # Changelog
 
-## Phase 1 — Repository Organization
+All notable project changes are organized by implementation phase. Dates are recorded only where explicitly verified.
 
-- Organized flat scripts into the `dbinjection/` Python package (`config.py`, `handlers.py`, `payloads.py`, `seed_data.py`, `run_benchmark.py`).
-- Centralized PostgreSQL/MongoDB connection settings and paths in `dbinjection/config.py` with `.env.example`.
-- Extracted payload definitions into `dbinjection/payloads.py` without modifying payload contents or verification logic.
-- Moved offline checks to `tests/test_offline_mongo.py` and `tests/test_offline_sql_strings.py`, and moved `setup.sh` to `scripts/setup.sh`.
-- Added repository scaffolding (`pyproject.toml`, `requirements.txt`, `Makefile`, `README.md`, `AGENTS.md`, `HANDOVER.md`, `.gitignore`).
+## [Unreleased] — Pending Phase 3
 
----
+### Pending
+- Install Docker and execute live PostgreSQL 16 and MongoDB 7.0 container verification (`docker compose config --quiet`, `up -d --wait`, `ps`).
+- Run live readiness polling (`--wait-only`), deterministic seeding, idempotency checks, and runtime role/grant enforcement tests (`PG_FULL_USER` vs. `PG_HARDENED_USER`, MongoDB `users_safe`).
+- Reconcile Phase 2A–2C module names, exact `(a)–(d)` config labels, 4 operation names, 3 dataset scale counts, and benchmark CLI path in `README.md`.
+- Execute full benchmark matrix and publish verified final outputs to `results/final/` / `outputs/final/`.
 
-# What changed from the original Gemini-generated files
+## [Phase 2E] — 2026-12-23
 
-## The bug fix
+### Changed
+- Updated `README.md` with module responsibility table, experimental matrix structure (with explicit repo-confirmation markers for unattached Phase 2A–2C metadata), Windows PowerShell workflow (including safe `.env` loading), metrics/outcome definitions, output publishing layout, and experimental limitations.
+- Updated `HANDOVER.md` to record completed offline phases and list the pending Phase 3 live database verification checklist.
+- Updated `AGENTS.md` with local-lab safety invariants, secrets hygiene, phase-boundary rules, Windows parity, and output-publishing rules.
+- Updated `.gitignore` to exclude `.env`, virtual environments, caches, local DB volumes/dumps, logs, temporary files, and raw/scratch outputs while allowing verified final research outputs under `results/final/` and `outputs/final/`.
+- Updated `CHANGELOG.md`.
 
-`handlers.py` (original) caught any database exception inside
-`pg_login_vulnerable` and returned `False` — identical to a query that ran
-fine and legitimately found no match. `run_benchmark.py`'s `run_security()`
-then counted both as "blocked." A payload that merely crashes the query
-(e.g. `' UNION SELECT 1 --` against a 3-column SELECT, a genuine column-count
-mismatch) was never actually *prevented by design* — it just happened not to
-work — so counting it as "blocked" overstated the vulnerable configuration's
-apparent security.
+### Verification
+- Documentation and configuration only; no Python implementation files modified; no live database commands or benchmarks executed.
 
-**Fix**: every handler now returns `{"status": ..., "data": ...}` with three
-distinct outcomes instead of a bool — `"ok"` / `"auth_failed"` / `"blocked"`
-/ `"not_found"` / `"error"` — and `run_benchmark.py`'s summary reports Attack
-Block Rate, Bypass Rate, and Error Rate as three separate numbers (see the
-`sql_login_union_mismatched_cols` payload, kept specifically to demonstrate
-this).
+## [Phase 2D.2]
 
-## Structural additions (to match the methodology)
+### Changed
+- Updated `docker-compose.yaml` to retain `postgres:16` and `mongo:7.0`, bind ports strictly to `127.0.0.1`, read configuration from `.env`, enable SCRAM-SHA-256 init args for PostgreSQL, and add `pg_isready` / `mongosh` ping health checks.
+- Updated `dbinjection/seed_data.py` with loopback and dedicated lab DB guards (including post-connect DB name verification), bounded readiness polling replacing fixed delays, deterministic synthetic generation, safe `psycopg.sql` role/grant/timeout DDL composition, and `users_safe` MongoDB seeding without password hashes.
+- Updated `scripts/setup.sh` with safe non-`eval` `.env` loading, placeholder-password checks, `docker compose up -d --wait`, live `--wait-only` verification, `--env-only` / `--skip-seed` flags, and separation from benchmark execution.
+- Updated `Makefile` with separate targets for `setup-env`, `setup`, `check-target`, `up`, `wait`, `seed`, `seed-dry-run`, `test`, `benchmark` (`BENCH_CMD`), `status`, `down`, and `down-volumes`.
 
-| Added | Why |
-|---|---|
-| Configs **C** (naive filter) and **D** (hardened + access control) | the methodology commits to four configurations, not two |
-| Operations **search**, **lookup-by-id**, **profile-update** | the methodology commits to four operations, not just login |
-| `email` column (Postgres) / field (Mongo) | needed for the profile-update operation |
-| `uid` field (Mongo) | a stable integer id so Mongo's "lookup" operation parallels Postgres's `id`, instead of relying on `ObjectId` |
-| `products` table/collection | needed for the search operation (and for the UNION-exfiltration SQLi payload, which targets it) |
-| `app_full` / `app_hardened` Postgres roles with column-level `GRANT`s | config D's access-control claim — `app_hardened` can `UPDATE (email)` but not `role`, enforced by Postgres itself |
-| `users_safe` Mongo view (password projected out) | config D's read-side equivalent, since MongoDB Community has no built-in column-level ACL |
-| Two mutation-verifying payloads (`sql_profile_stacked_privesc`, `nosql_profile_mass_assignment_role`) | these check the database **directly** after the request (not just the HTTP-less return value), then reset state, so a stacked-query/mass-assignment attack that silently succeeds doesn't go unnoticed |
-| `--label` on `run_benchmark.py`, scale-tagged + append-mode CSVs | the original `security_results.csv`/`performance_results.csv` were overwritten every run, losing the 1k results the moment you reseeded to 10k |
+### Verification
+- Live Docker checks not executed (Docker not yet installed). Local offline verification commands provided in `README.md` and `HANDOVER.md`.
 
-## Two findings this setup is specifically built to surface
+## [Phase 2D.1]
 
-1. **Config C (signature/blocklist filtering) is not equivalent to
-   parameterization/type-checking.** It catches the textbook payloads
-   (`UNION`, numeric `OR 1=1`, `$ne`, `$where`) but is expected to miss:
-   `sql_lookup_boolean_string_evades_filter` (`OR 'a'='a'`, no digits),
-   `nosql_login_exists_evades_filter` / `nosql_lookup_exists_evades_filter`
-   (`$exists` isn't in the operator blocklist), and
-   `nosql_profile_mass_assignment_role` (`role` isn't a `$`-prefixed
-   operator at all — a blocklist built around operator syntax has nothing
-   to catch here).
-2. **Type-checking/allow-listing (B/D) stops all of the above uniformly**,
-   because it rejects the *mechanism* (wrong type, disallowed field) rather
-   than pattern-matching known *syntax*. This is the empirical version of
-   the "detection vs. prevention" gap your literature review already
-   describes for SQL injection — the lab extends it concretely to a
-   NoSQL-specific failure mode (mass assignment) your SQL-only sources
-   wouldn't have predicted.
+### Changed
+- Modified `.env.example`, `dbinjection/backends.py`, and `dbinjection/config.py` for environment-driven database configuration, loopback-only URI restrictions, credential encoding, and timeout kwargs/dispatch.
 
-## Verified without a live Postgres/MongoDB
+### Verification
+- Confirmed offline: `Phase 2D.1 offline checks passed`; `git status --short` reported only `.env.example`, `dbinjection/backends.py`, and `dbinjection/config.py` modified.
+- Root `run_benchmark.py` was not found (`[Errno 2] No such file or directory`); real CLI entrypoint `--help` smoke test remains pending.
 
-`tests/test_offline_mongo.py` and `tests/test_offline_sql_strings.py` exercise
-the handler logic above using `mongomock` and a fake cursor, respectively.
-Run them with `python -m tests.test_offline_mongo` and
-`python -m tests.test_offline_sql_strings`; both should print all-`PASS`.
+## [Phase 2A–2C]
 
-## Deliberately left unchanged (say this in your Limitations)
-
-- **Plaintext passwords.** Kept as-is from the original files. The
-  comparison here is about query-construction technique (concatenation vs.
-  parameterization vs. filtering vs. allow-listing), not credential
-  storage, so this was a scope call to avoid a larger rewrite under your
-  deadline.
-- **No MongoDB `--auth`.** Config D's Mongo side enforces access control
-  at the application layer (type/field checks) plus a projection view,
-  not true database-level RBAC. This asymmetry between Postgres's mature
-  column-level grants and MongoDB Community's weaker out-of-the-box
-  access control is itself a legitimate, citable comparative finding.
+### Changed
+- Completed prior implementation corrections and modular refactoring (exact file list and per-phase summaries to be confirmed from Git history in the local checkout).

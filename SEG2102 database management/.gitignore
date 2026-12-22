@@ -1,15 +1,101 @@
-__pycache__/
-*.py[cod]
-*$py.class
+# ---------------------------------------------------------------------------
+# Environment variables and secrets
+# ---------------------------------------------------------------------------
+.env
+.env.*
+!.env.example
+!.env.template
+*.pem
+*.key
+secrets/
+
+# ---------------------------------------------------------------------------
+# Python virtual environments
+# ---------------------------------------------------------------------------
 .venv/
 venv/
 env/
-.env
+ENV/
+
+# ---------------------------------------------------------------------------
+# Python bytecode, caches, packaging, and test artifacts
+# ---------------------------------------------------------------------------
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
 *.egg-info/
-dist/
+.eggs/
 build/
+dist/
 .pytest_cache/
-results/*.csv
-!results/.gitkeep
+.mypy_cache/
+.ruff_cache/
+.hypothesis/
+.tox/
+.nox/
+.coverage
+.coverage.*
+htmlcov/
+coverage.xml
+junit*.xml
+
+# ---------------------------------------------------------------------------
+# Local database volumes, dumps, and backups
+# ---------------------------------------------------------------------------
+pg_data/
+mongo_data/
+data/postgres/
+data/mongodb/
+*.dump
+*.bak
+*.backup
+*.sql.gz
+*.sqlite
+*.sqlite3
+
+# ---------------------------------------------------------------------------
+# Logs, temporary files, and editor/OS artifacts
+# ---------------------------------------------------------------------------
+*.log
+logs/
+tmp/
+temp/
+*.tmp
+*.temp
+*.partial
+*.swp
+*.swo
+*~
 .DS_Store
 Thumbs.db
+Desktop.ini
+ehthumbs.db
+.vscode/
+.idea/
+*.sublime-*
+
+# ---------------------------------------------------------------------------
+# Benchmark / research outputs
+# Ignore raw runs and scratch outputs by default, while allowing verified final
+# research outputs (tables, JSON/CSV summaries, charts, figures) to be
+# committed under results/final/ or outputs/final/ once audited.
+# Parent directories use /* so Git evaluates the negation rules below them.
+# ---------------------------------------------------------------------------
+results/*
+!results/README.md
+!results/final/
+!results/final/**
+results/final/**/*.tmp
+results/final/**/*.temp
+results/final/**/*.partial
+results/final/**/*.log
+
+outputs/*
+!outputs/README.md
+!outputs/final/
+!outputs/final/**
+outputs/final/**/*.tmp
+outputs/final/**/*.temp
+outputs/final/**/*.partial
+outputs/final/**/*.log

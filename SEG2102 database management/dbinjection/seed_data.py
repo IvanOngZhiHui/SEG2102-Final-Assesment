@@ -1,197 +1,713 @@
-"""Seed both databases with users + products at a chosen scale.
-
-Usage:
-    python -m dbinjection.seed_data --num-users 1000
-    python -m dbinjection.seed_data --num-users 10000
-    python -m dbinjection.seed_data --num-users 100000
-
-Each run drops and recreates both the users and products data, so re-run
-this before each scale point of your benchmark (1k / 10k / 100k per the
-methodology). Usernames stay stable across scales ("admin" for i=0,
-"user_1".."user_{N-1}" after that) so your existing SQL_MALICIOUS /
-NOSQL_MALICIOUS payload lists keep working unchanged.
-"""
+"""Deterministic local-only database readiness checks, role setup, and seeding."""
 import argparse
+import hashlib
+import math
 import random
+import re
+import sys
+import time
+from urllib.parse import unquote, urlsplit
 
 import psycopg
+from psycopg import sql
 from pymongo import MongoClient
 
 from dbinjection import config
 
+DEFAULT_SEED = 42
+DEFAULT_USER_COUNT = 100
+DEFAULT_PRODUCT_COUNT = 500
+DEFAULT_WAIT_TIMEOUT_S = 60
+DEFAULT_WAIT_INTERVAL_S = 0.5
+MAX_WAIT_INTERVAL_S = 2.0
 
-def make_users(num_users):
-    return [
-        (
-            "admin" if i == 0 else f"user_{i}",
-            f"pass_{i:06d}",
-            f"{'admin' if i == 0 else f'user_{i}'}@lab.local",
-            "admin" if i == 0 else "user",
+_ALLOWED_LAB_DB_EXACT = frozenset(
+    {"dbinjection_lab", "dbinjection", "dbinjection_test"}
+)
+_FORBIDDEN_DB_NAMES = frozenset(
+    {
+        "postgres",
+        "template0",
+        "template1",
+        "admin",
+        "config",
+        "local",
+        "prod",
+        "production",
+        "staging",
+        "main",
+        "master",
+        "defaultdb",
+        "test",
+    }
+)
+_LAB_DB_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,62}$")
+_PG_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,62}$")
+_PLACEHOLDER_PREFIX = "replace-with-local-"
+_CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
+
+_PRODUCT_ADJECTIVES = (
+    "Compact",
+    "Durable",
+    "Ergonomic",
+    "Modular",
+    "Portable",
+    "Precision",
+    "Quiet",
+    "Reinforced",
+    "Slim",
+    "Wireless",
+)
+_PRODUCT_NOUNS = (
+    "Adapter",
+    "Backpack",
+    "Charger",
+    "Dock",
+    "Headset",
+    "Keyboard",
+    "Lamp",
+    "Monitor",
+    "Mouse",
+    "Stand",
+)
+_PRODUCT_CATEGORIES = (
+    "accessories",
+    "audio",
+    "cables",
+    "display",
+    "input",
+    "lighting",
+    "power",
+    "storage",
+)
+
+
+def _positive_int(value: str | int, label: str) -> int:
+    if isinstance(value, bool):
+        raise ValueError(f"{label} must be a positive integer, got bool")
+    if isinstance(value, int):
+        parsed = value
+    else:
+        stripped = str(value).strip()
+        if not stripped.isdigit():
+            raise ValueError(f"{label} must be a positive integer, got {value!r}")
+        parsed = int(stripped)
+    if parsed < 1:
+        raise ValueError(f"{label} must be >= 1, got {parsed}")
+    return parsed
+
+
+def validate_pg_identifier(name: str, label: str = "identifier") -> str:
+    """Validate a PostgreSQL role or schema identifier before sql.Identifier quoting."""
+    if not isinstance(name, str) or not _PG_IDENT_RE.fullmatch(name):
+        raise ValueError(
+            f"Invalid PostgreSQL {label} {name!r}; expected ASCII letters, digits, or '_' "
+            "(starting with letter or '_', max 63 chars)."
         )
-        for i in range(num_users)
-    ]
+    return name
 
 
-def make_products(num_products, rng):
-    return [
-        (
-            f"Product {i}",
-            rng.choice(config.PRODUCT_CATEGORIES),
-            round(rng.uniform(5, 999), 2),
-            f"synthetic catalog item {i}",
+def validate_pg_password(
+    password: str, label: str = "password", *, allow_placeholder: bool = False
+) -> str:
+    """Validate PostgreSQL role password without printing its value in errors."""
+    if not isinstance(password, str) or not password:
+        raise ValueError(f"{label} must be set to a non-empty local laboratory value.")
+    if _CONTROL_CHAR_RE.search(password):
+        raise ValueError(f"{label} must not contain control characters.")
+    if not allow_placeholder and password.startswith(_PLACEHOLDER_PREFIX):
+        raise ValueError(
+            f"{label} still uses the .env.example placeholder; replace it in .env before seeding."
         )
-        for i in range(num_products)
-    ]
+    return password
 
 
-def seed_postgres(users, products):
-    with psycopg.connect(config.PG_DSN_ADMIN) as conn:
-        with conn.cursor() as cur:
-            cur.execute("DROP TABLE IF EXISTS users CASCADE;")
-            cur.execute("DROP TABLE IF EXISTS products CASCADE;")
-            cur.execute(
-                """
-                CREATE TABLE users (
-                    id SERIAL PRIMARY KEY,
-                    username VARCHAR(64) UNIQUE NOT NULL,
-                    password VARCHAR(64) NOT NULL,
-                    email VARCHAR(128) NOT NULL,
-                    role VARCHAR(16) NOT NULL
-                );
-                """
-            )
-            cur.execute(
-                """
-                CREATE TABLE products (
-                    id SERIAL PRIMARY KEY,
-                    name VARCHAR(128) NOT NULL,
-                    category VARCHAR(32),
-                    price NUMERIC(10,2),
-                    description TEXT
-                );
-                """
-            )
-            cur.executemany(
-                "INSERT INTO users (username, password, email, role) VALUES (%s, %s, %s, %s)",
-                users,
-            )
-            cur.executemany(
-                "INSERT INTO products (name, category, price, description) VALUES (%s, %s, %s, %s)",
-                products,
-            )
-            cur.execute("CREATE INDEX idx_users_username ON users(username);")
+def validate_lab_db_name(db_name: str, label: str = "database") -> str:
+    """Allow seeding only against dedicated local laboratory databases."""
+    if not isinstance(db_name, str) or not db_name.strip():
+        raise ValueError(f"{label} must not be empty.")
+    normalized = db_name.strip().lower()
+    if not _LAB_DB_NAME_RE.fullmatch(normalized):
+        raise ValueError(f"Unsafe {label} name rejected: {db_name!r}")
+    if normalized in _FORBIDDEN_DB_NAMES:
+        raise ValueError(
+            f"Refusing to target protected/system {label} {db_name!r}; "
+            "use a dedicated local lab database (e.g., dbinjection_lab)."
+        )
+    is_dedicated = normalized in _ALLOWED_LAB_DB_EXACT or (
+        normalized.startswith("dbinjection_")
+        and normalized.endswith(("_lab", "_test"))
+    )
+    if not is_dedicated:
+        raise ValueError(
+            f"Refusing to seed non-laboratory {label} {db_name!r}; "
+            "expected 'dbinjection_lab' or 'dbinjection_*_lab/_test'."
+        )
+    return db_name.strip()
 
-            # --- Config D access control: a least-privilege Postgres role ---
-            # app_full  : used by configs A/B/C. One over-privileged account,
-            #             matching how most real apps are actually set up.
-            # app_hardened : used by config D. Column-level GRANTs mean that
-            #             even a successful injection against this role
-            #             cannot write to the "role" column -- Postgres
-            #             itself refuses it, independent of the Python code.
-            cur.execute(
-                f"""
-                DO $$
-                BEGIN
-                    IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = '{config.PG_FULL_USER}') THEN
-                        CREATE ROLE {config.PG_FULL_USER} LOGIN PASSWORD '{config.PG_FULL_PASSWORD}';
-                    END IF;
-                    IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = '{config.PG_HARDENED_USER}') THEN
-                        CREATE ROLE {config.PG_HARDENED_USER} LOGIN PASSWORD '{config.PG_HARDENED_PASSWORD}';
-                    END IF;
-                END
-                $$;
-                """
-            )
-            cur.execute(
-                f"GRANT CONNECT ON DATABASE {config.PG_DB} TO {config.PG_FULL_USER}, {config.PG_HARDENED_USER};"
-            )
-            cur.execute(
-                f"GRANT USAGE ON SCHEMA public TO {config.PG_FULL_USER}, {config.PG_HARDENED_USER};"
+
+def _extract_uri_db_name(uri: str, label: str) -> str:
+    parsed = urlsplit(uri)
+    db_name = unquote(parsed.path.lstrip("/"))
+    if not db_name or "/" in db_name:
+        raise ValueError(
+            f"{label} must specify a single dedicated laboratory database name."
+        )
+    return db_name
+
+
+def validate_lab_targets(*, require_real_passwords: bool = True) -> dict:
+    """Validate loopback hosts, URI safety, lab DB names, and distinct PG role settings."""
+    pg_admin_dsn = config.validate_pg_dsn(config.PG_DSN_ADMIN, "PG_DSN_ADMIN")
+    pg_full_dsn = config.validate_pg_dsn(config.PG_DSN_FULL, "PG_DSN_FULL")
+    pg_hardened_dsn = config.validate_pg_dsn(
+        config.PG_DSN_HARDENED, "PG_DSN_HARDENED"
+    )
+    mongo_uri = config.validate_mongo_uri(config.MONGO_URI, "MONGO_URI")
+
+    pg_db = validate_lab_db_name(config.PG_DB, "PG_DB")
+    mongo_db = validate_lab_db_name(config.MONGO_DB, "MONGO_DB")
+
+    for label, dsn in (
+        ("PG_DSN_ADMIN", pg_admin_dsn),
+        ("PG_DSN_FULL", pg_full_dsn),
+        ("PG_DSN_HARDENED", pg_hardened_dsn),
+    ):
+        uri_db = validate_lab_db_name(_extract_uri_db_name(dsn, label), label)
+        if uri_db != pg_db:
+            raise ValueError(
+                f"{label} targets database {uri_db!r}, which does not match PG_DB={pg_db!r}."
             )
 
-            cur.execute(
-                f"GRANT SELECT, INSERT, UPDATE, DELETE ON users, products TO {config.PG_FULL_USER};"
-            )
-            cur.execute(
-                f"GRANT USAGE, SELECT ON SEQUENCE users_id_seq TO {config.PG_FULL_USER};"
-            )
+    mongo_uri_db = validate_lab_db_name(
+        _extract_uri_db_name(mongo_uri, "MONGO_URI"), "MONGO_URI"
+    )
+    if mongo_uri_db != mongo_db:
+        raise ValueError(
+            f"MONGO_URI targets database {mongo_uri_db!r}, which does not match MONGO_DB={mongo_db!r}."
+        )
 
-            cur.execute(
-                f"GRANT SELECT, INSERT, DELETE ON users TO {config.PG_HARDENED_USER};"
-            )
-            cur.execute(
-                f"GRANT UPDATE (email) ON users TO {config.PG_HARDENED_USER};"
-            )  # role/password NOT grantable
-            cur.execute(
-                f"GRANT SELECT ON products TO {config.PG_HARDENED_USER};"
-            )
-            cur.execute(
-                f"GRANT USAGE, SELECT ON SEQUENCE users_id_seq TO {config.PG_HARDENED_USER};"
-            )
+    admin_role = validate_pg_identifier(config.PG_ADMIN_USER, "PG_ADMIN_USER")
+    full_role = validate_pg_identifier(config.PG_FULL_USER, "PG_FULL_USER")
+    hardened_role = validate_pg_identifier(config.PG_HARDENED_USER, "PG_HARDENED_USER")
 
-        conn.commit()
-    print(
-        f"[postgres] seeded {len(users)} users, {len(products)} products; "
-        f"{config.PG_FULL_USER} / {config.PG_HARDENED_USER} roles ready"
+    if len({admin_role, full_role, hardened_role}) != 3:
+        raise ValueError(
+            "PG_ADMIN_USER, PG_FULL_USER, and PG_HARDENED_USER must be distinct roles."
+        )
+
+    validate_pg_password(
+        config.PG_ADMIN_PASSWORD,
+        "PG_ADMIN_PASSWORD",
+        allow_placeholder=not require_real_passwords,
+    )
+    validate_pg_password(
+        config.PG_FULL_PASSWORD,
+        "PG_FULL_PASSWORD",
+        allow_placeholder=not require_real_passwords,
+    )
+    validate_pg_password(
+        config.PG_HARDENED_PASSWORD,
+        "PG_HARDENED_PASSWORD",
+        allow_placeholder=not require_real_passwords,
+    )
+
+    return {
+        "pg_admin_dsn": pg_admin_dsn,
+        "pg_full_dsn": pg_full_dsn,
+        "pg_hardened_dsn": pg_hardened_dsn,
+        "mongo_uri": mongo_uri,
+        "pg_db": pg_db,
+        "mongo_db": mongo_db,
+        "admin_role": admin_role,
+        "full_role": full_role,
+        "hardened_role": hardened_role,
+    }
+
+
+def _hash_lab_password(raw_password: str) -> str:
+    return hashlib.sha256(f"dbinjection-lab:{raw_password}".encode("utf-8")).hexdigest()
+
+
+def generate_users(
+    count: int = DEFAULT_USER_COUNT, seed: int = DEFAULT_SEED
+) -> list[dict]:
+    """Generate deterministic synthetic user records for SQL and MongoDB."""
+    total = _positive_int(count, "user count")
+    rng = random.Random(int(seed))
+    users: list[dict] = []
+    for idx in range(1, total + 1):
+        if idx == 1:
+            username = "perf_user"
+            email = "perf_user@lab.local"
+            role = "user"
+        elif idx == 2:
+            username = "lab_admin_account"
+            email = "lab_admin@lab.local"
+            role = "admin"
+        else:
+            token = rng.randint(1000, 9999)
+            username = f"user_{idx:04d}_{token}"
+            email = f"user_{idx:04d}@lab.local"
+            role = "user"
+        users.append(
+            {
+                "uid": idx,
+                "username": username,
+                "password_hash": _hash_lab_password(f"lab-user-pass-{idx:04d}-{seed}"),
+                "email": email,
+                "role": role,
+            }
+        )
+    return users
+
+
+def generate_products(
+    count: int = DEFAULT_PRODUCT_COUNT, seed: int = DEFAULT_SEED
+) -> list[dict]:
+    """Generate deterministic synthetic product records with finite prices."""
+    total = _positive_int(count, "product count")
+    rng = random.Random(int(seed) + 10007)
+    products: list[dict] = []
+    for idx in range(1, total + 1):
+        adj = _PRODUCT_ADJECTIVES[rng.randrange(len(_PRODUCT_ADJECTIVES))]
+        noun = _PRODUCT_NOUNS[rng.randrange(len(_PRODUCT_NOUNS))]
+        category = _PRODUCT_CATEGORIES[rng.randrange(len(_PRODUCT_CATEGORIES))]
+        price = round(rng.uniform(5.0, 499.99), 2)
+        if not math.isfinite(price):
+            raise ValueError(f"Generated non-finite price for product {idx}")
+        products.append(
+            {
+                "id": idx,
+                "name": f"{adj} {noun} {idx:03d}",
+                "category": category,
+                "price": price,
+                "description": (
+                    f"Synthetic {category} item {idx:03d} ({adj.lower()} {noun.lower()})."
+                ),
+            }
+        )
+    return products
+
+
+def compose_pg_role_upsert_sql(
+    role_name: str, password: str, *, exists: bool, allow_placeholder: bool = False
+) -> sql.Composed:
+    """Safely compose CREATE/ALTER ROLE DDL using psycopg.sql Identifier and Literal."""
+    safe_role = validate_pg_identifier(role_name, "role")
+    safe_pw = validate_pg_password(
+        password, f"{role_name} password", allow_placeholder=allow_placeholder
+    )
+    verb = "ALTER ROLE" if exists else "CREATE ROLE"
+    return sql.SQL(
+        "{verb} {role} WITH LOGIN PASSWORD {pw} "
+        "NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION"
+    ).format(
+        verb=sql.SQL(verb),
+        role=sql.Identifier(safe_role),
+        pw=sql.Literal(safe_pw),
     )
 
 
-def seed_mongo(users, products):
-    client = MongoClient(config.MONGO_URI)
-    db = client[config.MONGO_DB]
+def compose_pg_grant_statements(
+    db_name: str,
+    admin_role: str,
+    full_role: str,
+    hardened_role: str,
+    *,
+    statement_timeout_ms: int,
+    lock_timeout_ms: int,
+) -> list[sql.Composed]:
+    """Compose least-privilege PostgreSQL grants and per-role timeouts safely."""
+    safe_db = validate_lab_db_name(db_name, "PG_DB")
+    safe_admin = validate_pg_identifier(admin_role, "PG_ADMIN_USER")
+    safe_full = validate_pg_identifier(full_role, "PG_FULL_USER")
+    safe_hardened = validate_pg_identifier(hardened_role, "PG_HARDENED_USER")
+    stmt_ms = _positive_int(statement_timeout_ms, "PG_STATEMENT_TIMEOUT_MS")
+    lock_ms = _positive_int(lock_timeout_ms, "PG_LOCK_TIMEOUT_MS")
 
-    db.users.drop()
-    db.products.drop()
+    db_ident = sql.Identifier(safe_db)
+    admin_ident = sql.Identifier(safe_admin)
+    full_ident = sql.Identifier(safe_full)
+    hardened_ident = sql.Identifier(safe_hardened)
+    users_tbl = sql.Identifier("public", "users")
+    products_tbl = sql.Identifier("public", "products")
+
+    return [
+        # Lock down database and public schema defaults.
+        sql.SQL("REVOKE ALL ON DATABASE {db} FROM PUBLIC").format(db=db_ident),
+        sql.SQL("REVOKE CREATE ON SCHEMA public FROM PUBLIC"),
+        sql.SQL("GRANT CONNECT, TEMPORARY ON DATABASE {db} TO {role}").format(
+            db=db_ident, role=admin_ident
+        ),
+        # Reset existing privileges on lab runtime roles for idempotent reruns.
+        sql.SQL("REVOKE ALL PRIVILEGES ON ALL TABLES IN SCHEMA public FROM {role}").format(
+            role=full_ident
+        ),
+        sql.SQL("REVOKE ALL PRIVILEGES ON ALL SEQUENCES IN SCHEMA public FROM {role}").format(
+            role=full_ident
+        ),
+        sql.SQL("REVOKE ALL PRIVILEGES ON ALL TABLES IN SCHEMA public FROM {role}").format(
+            role=hardened_ident
+        ),
+        sql.SQL("REVOKE ALL PRIVILEGES ON ALL SEQUENCES IN SCHEMA public FROM {role}").format(
+            role=hardened_ident
+        ),
+        # PG_FULL_USER (configs a, b, c): standard DML on lab tables only.
+        sql.SQL("GRANT CONNECT ON DATABASE {db} TO {role}").format(
+            db=db_ident, role=full_ident
+        ),
+        sql.SQL("GRANT USAGE ON SCHEMA public TO {role}").format(role=full_ident),
+        sql.SQL("GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE {u}, {p} TO {role}").format(
+            u=users_tbl, p=products_tbl, role=full_ident
+        ),
+        sql.SQL("GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO {role}").format(
+            role=full_ident
+        ),
+        # PG_HARDENED_USER (config d): least privilege (read products/users, update email only).
+        sql.SQL("GRANT CONNECT ON DATABASE {db} TO {role}").format(
+            db=db_ident, role=hardened_ident
+        ),
+        sql.SQL("GRANT USAGE ON SCHEMA public TO {role}").format(role=hardened_ident),
+        sql.SQL("GRANT SELECT ON TABLE {u}, {p} TO {role}").format(
+            u=users_tbl, p=products_tbl, role=hardened_ident
+        ),
+        sql.SQL("GRANT UPDATE ({col}) ON TABLE {u} TO {role}").format(
+            col=sql.Identifier("email"), u=users_tbl, role=hardened_ident
+        ),
+        # Enforce per-role query/lock timeouts in PostgreSQL as defense in depth.
+        sql.SQL("ALTER ROLE {role} SET statement_timeout = {val}").format(
+            role=full_ident, val=sql.Literal(f"{stmt_ms}ms")
+        ),
+        sql.SQL("ALTER ROLE {role} SET lock_timeout = {val}").format(
+            role=full_ident, val=sql.Literal(f"{lock_ms}ms")
+        ),
+        sql.SQL("ALTER ROLE {role} SET statement_timeout = {val}").format(
+            role=hardened_ident, val=sql.Literal(f"{stmt_ms}ms")
+        ),
+        sql.SQL("ALTER ROLE {role} SET lock_timeout = {val}").format(
+            role=hardened_ident, val=sql.Literal(f"{lock_ms}ms")
+        ),
+    ]
+
+
+def wait_for_postgres(
+    dsn: str,
+    *,
+    timeout_s: int = DEFAULT_WAIT_TIMEOUT_S,
+    interval_s: float = DEFAULT_WAIT_INTERVAL_S,
+) -> None:
+    """Poll PostgreSQL until SELECT 1 succeeds or timeout expires (no fixed sleep)."""
+    safe_dsn = config.validate_pg_dsn(dsn, "PG_DSN_ADMIN")
+    max_wait = _positive_int(timeout_s, "wait timeout")
+    deadline = time.monotonic() + max_wait
+    delay = max(0.1, float(interval_s))
+    last_exc: Exception | None = None
+
+    while True:
+        conn = None
+        try:
+            conn = psycopg.connect(safe_dsn, **config.build_pg_connect_kwargs(safe_dsn))
+            with conn.cursor() as cur:
+                cur.execute("SELECT 1")
+                cur.fetchone()
+            return
+        except Exception as exc:
+            last_exc = exc
+            if time.monotonic() >= deadline:
+                raise TimeoutError(
+                    f"PostgreSQL was not ready within {max_wait}s: {type(exc).__name__}"
+                ) from last_exc
+            remaining = deadline - time.monotonic()
+            time.sleep(min(delay, MAX_WAIT_INTERVAL_S, max(0.0, remaining)))
+            delay = min(delay * 1.5, MAX_WAIT_INTERVAL_S)
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+
+def wait_for_mongo(
+    uri: str,
+    *,
+    timeout_s: int = DEFAULT_WAIT_TIMEOUT_S,
+    interval_s: float = DEFAULT_WAIT_INTERVAL_S,
+) -> None:
+    """Poll MongoDB until admin ping succeeds or timeout expires (no fixed sleep)."""
+    safe_uri = config.validate_mongo_uri(uri, "MONGO_URI")
+    max_wait = _positive_int(timeout_s, "wait timeout")
+    deadline = time.monotonic() + max_wait
+    delay = max(0.1, float(interval_s))
+    last_exc: Exception | None = None
+
+    while True:
+        client = None
+        try:
+            client = MongoClient(safe_uri, **config.build_mongo_client_kwargs())
+            client.admin.command("ping")
+            return
+        except Exception as exc:
+            last_exc = exc
+            if time.monotonic() >= deadline:
+                raise TimeoutError(
+                    f"MongoDB was not ready within {max_wait}s: {type(exc).__name__}"
+                ) from last_exc
+            remaining = deadline - time.monotonic()
+            time.sleep(min(delay, MAX_WAIT_INTERVAL_S, max(0.0, remaining)))
+            delay = min(delay * 1.5, MAX_WAIT_INTERVAL_S)
+        finally:
+            if client is not None:
+                try:
+                    client.close()
+                except Exception:
+                    pass
+
+
+def wait_for_databases(targets: dict, timeout_s: int = DEFAULT_WAIT_TIMEOUT_S) -> None:
+    wait_for_postgres(targets["pg_admin_dsn"], timeout_s=timeout_s)
+    wait_for_mongo(targets["mongo_uri"], timeout_s=timeout_s)
+
+
+def seed_postgres(targets: dict, users: list[dict], products: list[dict]) -> None:
+    """Create schema, seed deterministic rows, and apply safe role/grant DDL."""
+    conn = None
     try:
-        db.command("collMod", "users_safe")  # no-op if it doesn't exist
-    except Exception:
-        pass
-    db.drop_collection("users_safe")
+        conn = psycopg.connect(
+            targets["pg_admin_dsn"],
+            **config.build_pg_connect_kwargs(targets["pg_admin_dsn"]),
+        )
+        with conn.cursor() as cur:
+            cur.execute("SELECT current_database()")
+            connected_db = cur.fetchone()[0]
+            if connected_db != targets["pg_db"]:
+                raise RuntimeError(
+                    f"Connected PostgreSQL database {connected_db!r} does not match "
+                    f"validated lab target {targets['pg_db']!r}; aborting seed."
+                )
 
-    user_docs = [
-        {"uid": i, "username": u, "password": p, "email": e, "role": r}
-        for i, (u, p, e, r) in enumerate(users)
-    ]
-    db.users.insert_many(user_docs)
-    db.users.create_index("username", unique=True)
-    db.users.create_index("uid", unique=True)
+            with conn.transaction():
+                cur.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS public.users (
+                        uid INTEGER PRIMARY KEY,
+                        username TEXT UNIQUE NOT NULL,
+                        password_hash TEXT NOT NULL,
+                        email TEXT NOT NULL,
+                        role TEXT NOT NULL DEFAULT 'user'
+                    )
+                    """
+                )
+                cur.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS public.products (
+                        id INTEGER PRIMARY KEY,
+                        name TEXT NOT NULL,
+                        category TEXT NOT NULL,
+                        price NUMERIC(10, 2) NOT NULL CHECK (price >= 0),
+                        description TEXT NOT NULL
+                    )
+                    """
+                )
+                cur.execute("TRUNCATE TABLE public.users, public.products RESTART IDENTITY")
+                cur.executemany(
+                    """
+                    INSERT INTO public.users (uid, username, password_hash, email, role)
+                    VALUES (%s, %s, %s, %s, %s)
+                    """,
+                    [
+                        (u["uid"], u["username"], u["password_hash"], u["email"], u["role"])
+                        for u in users
+                    ],
+                )
+                cur.executemany(
+                    """
+                    INSERT INTO public.products (id, name, category, price, description)
+                    VALUES (%s, %s, %s, %s, %s)
+                    """,
+                    [
+                        (p["id"], p["name"], p["category"], p["price"], p["description"])
+                        for p in products
+                    ],
+                )
 
-    db.products.insert_many(
-        [{"name": n, "category": c, "price": pr, "description": d} for n, c, pr, d in products]
+            for role_name, role_password in (
+                (targets["full_role"], config.PG_FULL_PASSWORD),
+                (targets["hardened_role"], config.PG_HARDENED_PASSWORD),
+            ):
+                cur.execute("SELECT 1 FROM pg_roles WHERE rolname = %s", (role_name,))
+                role_exists = cur.fetchone() is not None
+                cur.execute(
+                    compose_pg_role_upsert_sql(
+                        role_name, role_password, exists=role_exists
+                    )
+                )
+
+            grant_stmts = compose_pg_grant_statements(
+                targets["pg_db"],
+                targets["admin_role"],
+                targets["full_role"],
+                targets["hardened_role"],
+                statement_timeout_ms=config.PG_STATEMENT_TIMEOUT_MS,
+                lock_timeout_ms=config.PG_LOCK_TIMEOUT_MS,
+            )
+            with conn.transaction():
+                for stmt in grant_stmts:
+                    cur.execute(stmt)
+    finally:
+        if conn is not None:
+            conn.close()
+
+
+def seed_mongo(targets: dict, users: list[dict], products: list[dict]) -> None:
+    """Seed users, users_safe (no password hashes), and products collections."""
+    client = None
+    try:
+        client = MongoClient(targets["mongo_uri"], **config.build_mongo_client_kwargs())
+        db = client[targets["mongo_db"]]
+        if db.name != targets["mongo_db"]:
+            raise RuntimeError(
+                f"Connected MongoDB database {db.name!r} does not match "
+                f"validated lab target {targets['mongo_db']!r}; aborting seed."
+            )
+
+        safe_users = [
+            {
+                "uid": u["uid"],
+                "username": u["username"],
+                "email": u["email"],
+                "role": u["role"],
+            }
+            for u in users
+        ]
+
+        db.users.delete_many({})
+        db.users_safe.delete_many({})
+        db.products.delete_many({})
+
+        if users:
+            db.users.insert_many([dict(u) for u in users])
+            db.users_safe.insert_many(safe_users)
+        if products:
+            db.products.insert_many([dict(p) for p in products])
+
+        db.users.create_index("uid", unique=True)
+        db.users.create_index("username", unique=True)
+        db.users_safe.create_index("uid", unique=True)
+        db.users_safe.create_index("username", unique=True)
+        db.products.create_index("id", unique=True)
+        db.products.create_index("name")
+    finally:
+        if client is not None:
+            client.close()
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Wait for and deterministically seed local dbinjection lab databases."
     )
-
-    # Config D read-side access control: password projected out at the
-    # database level (not just by well-behaved application code).
-    db.command(
-        "create",
-        "users_safe",
-        viewOn="users",
-        pipeline=[{"$project": {"password": 0, "_id": 0}}],
-    )
-
-    print(f"[mongo] seeded {len(users)} users, {len(products)} products; users_safe view ready")
-
-
-def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--num-users", type=int, default=10_000)
     parser.add_argument(
-        "--num-products",
-        type=int,
-        default=None,
-        help="defaults to max(100, num_users // 20)",
+        "--check-target",
+        action="store_true",
+        help="Validate loopback-only and dedicated lab DB targets without connecting.",
     )
-    args = parser.parse_args()
+    parser.add_argument(
+        "--wait-only",
+        action="store_true",
+        help="Poll PostgreSQL and MongoDB until ready without modifying data.",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help=(
+            "Validate targets, generate deterministic data, and compose role DDL "
+            "without connecting."
+        ),
+    )
+    parser.add_argument(
+        "--wait-timeout",
+        type=int,
+        default=DEFAULT_WAIT_TIMEOUT_S,
+        help="Maximum seconds to wait for PostgreSQL and MongoDB readiness.",
+    )
+    parser.add_argument(
+        "--seed",
+        type=int,
+        default=DEFAULT_SEED,
+        help="Deterministic PRNG seed for synthetic data generation.",
+    )
+    parser.add_argument(
+        "--users",
+        type=int,
+        default=DEFAULT_USER_COUNT,
+        help="Number of synthetic users to generate.",
+    )
+    parser.add_argument(
+        "--products",
+        type=int,
+        default=DEFAULT_PRODUCT_COUNT,
+        help="Number of synthetic products to generate.",
+    )
+    return parser.parse_args(argv)
 
-    num_products = args.num_products or max(100, args.num_users // 20)
-    rng = random.Random(config.SEED_RNG_SEED)
 
-    users = make_users(args.num_users)
-    products = make_products(num_products, rng)
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    offline_mode = args.check_target or args.dry_run
+    targets = validate_lab_targets(require_real_passwords=not offline_mode)
+    wait_timeout = _positive_int(args.wait_timeout, "--wait-timeout")
 
-    seed_postgres(users, products)
-    seed_mongo(users, products)
+    if args.check_target:
+        print(
+            f"Target check OK: pg_db={targets['pg_db']}, mongo_db={targets['mongo_db']}, "
+            f"roles=({targets['admin_role']}, {targets['full_role']}, {targets['hardened_role']})"
+        )
+        return 0
+
+    if args.dry_run:
+        users = generate_users(args.users, args.seed)
+        products = generate_products(args.products, args.seed)
+        for role_name, role_pw in (
+            (targets["full_role"], config.PG_FULL_PASSWORD),
+            (targets["hardened_role"], config.PG_HARDENED_PASSWORD),
+        ):
+            compose_pg_role_upsert_sql(
+                role_name, role_pw, exists=False, allow_placeholder=True
+            )
+            compose_pg_role_upsert_sql(
+                role_name, role_pw, exists=True, allow_placeholder=True
+            )
+        grants = compose_pg_grant_statements(
+            targets["pg_db"],
+            targets["admin_role"],
+            targets["full_role"],
+            targets["hardened_role"],
+            statement_timeout_ms=config.PG_STATEMENT_TIMEOUT_MS,
+            lock_timeout_ms=config.PG_LOCK_TIMEOUT_MS,
+        )
+        print(
+            f"Dry run OK: users={len(users)}, products={len(products)}, "
+            f"seed={args.seed}, grant_statements={len(grants)}, "
+            f"pg_db={targets['pg_db']}, mongo_db={targets['mongo_db']}"
+        )
+        return 0
+
+    wait_for_databases(targets, timeout_s=wait_timeout)
+    if args.wait_only:
+        print(f"Databases ready: pg_db={targets['pg_db']}, mongo_db={targets['mongo_db']}")
+        return 0
+
+    users = generate_users(args.users, args.seed)
+    products = generate_products(args.products, args.seed)
+    seed_postgres(targets, users, products)
+    seed_mongo(targets, users, products)
+    print(
+        f"Seeding complete: users={len(users)}, products={len(products)}, "
+        f"seed={args.seed}, pg_db={targets['pg_db']}, mongo_db={targets['mongo_db']}"
+    )
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

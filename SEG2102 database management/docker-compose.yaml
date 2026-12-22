@@ -1,24 +1,68 @@
+# Local-only laboratory environment for dbinjection.
+# WARNING: This environment is intentionally vulnerable. Exposed ports are
+# bound strictly to 127.0.0.1. Never expose these services to a LAN or public network.
+#
+# Docker Compose reads .env from the repository root automatically.
+# Copy .env.example to .env and replace placeholder passwords before starting.
+
+name: dbinjection-lab
+
 services:
   postgres:
     image: postgres:16
-    container_name: seg2102_pg
+    container_name: dbinjection-postgres
+    restart: "no"
     environment:
-      POSTGRES_USER: ${PG_ADMIN_USER:-labuser}
-      POSTGRES_PASSWORD: ${PG_ADMIN_PASSWORD:-labpassword}
-      POSTGRES_DB: ${PG_DB:-seg2102}
+      POSTGRES_USER: ${PG_ADMIN_USER:-lab_admin}
+      POSTGRES_PASSWORD: ${PG_ADMIN_PASSWORD:?Set PG_ADMIN_PASSWORD in .env}
+      POSTGRES_DB: ${PG_DB:-dbinjection_lab}
+      POSTGRES_INITDB_ARGS: --auth-host=scram-sha-256 --auth-local=scram-sha-256
     ports:
-      - "${PG_PORT:-5432}:5432"
+      - "127.0.0.1:${PG_PORT:-5432}:5432"
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+    networks:
+      - dbinjection_lab
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "pg_isready -h 127.0.0.1 -p 5432 -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\" || exit 1",
+        ]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 10s
 
-  mongo:
+  mongodb:
     image: mongo:7.0
-    container_name: seg2102_mongo
+    container_name: dbinjection-mongodb
+    restart: "no"
+    environment:
+      MONGO_INITDB_ROOT_USERNAME: ${MONGO_USER:-}
+      MONGO_INITDB_ROOT_PASSWORD: ${MONGO_PASSWORD:-}
+      MONGO_INITDB_DATABASE: ${MONGO_DB:-dbinjection_lab}
     ports:
-      - "27017:27017"
-    # NOTE: the original version pinned --setParameter javascriptEnabled=false,
-    # which disables server-side JS globally -- that would make a $where
-    # attack fail identically under every configuration (A/B/C/D), hiding
-    # the one thing we actually want to compare: whether the APPLICATION
-    # layer stops it. Left at MongoDB's default (JS enabled) so the four
-    # configs can be fairly compared; the trade-off (a production system
-    # should usually disable this) is worth one sentence in your
-    # Limitations subsection.
+      - "127.0.0.1:${MONGO_PORT:-27017}:27017"
+    volumes:
+      - mongo_data:/data/db
+    networks:
+      - dbinjection_lab
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "mongosh --quiet --host 127.0.0.1 --port 27017 --eval \"quit(db.adminCommand({ ping: 1 }).ok ? 0 : 1)\" || exit 1",
+        ]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 15s
+
+networks:
+  dbinjection_lab:
+    driver: bridge
+
+volumes:
+  pg_data:
+  mongo_data:
