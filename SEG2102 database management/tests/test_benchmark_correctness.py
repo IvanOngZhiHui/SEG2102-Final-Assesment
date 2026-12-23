@@ -374,14 +374,17 @@ class TestPerformanceBenchmarkCorrectness(unittest.TestCase):
             self.assertEqual((sql_sum["n"], sql_sum["warmup_n"], sql_sum["ok_count"], sql_sum["failed_count"]), (2, 2, 2, 0))
             warmup_csv = res_dir / "performance_warmup_failures_w.csv"
             self.assertTrue(warmup_csv.exists())
-            w_rows = list(csv.DictReader(open(warmup_csv, encoding="utf-8")))
+            with open(warmup_csv, encoding="utf-8", newline="") as f:
+                w_rows = list(csv.DictReader(f))
             self.assertEqual(len(w_rows), 2)
             self.assertEqual(w_rows[0]["status"], "error")
             self.assertIn("cold start failure", w_rows[0]["error_detail"])
             self.assertEqual(w_rows[1]["status"], "blocked")
-            raw_rows = list(csv.DictReader(open(res_dir / "performance_results_w.csv", encoding="utf-8")))
+            with open(res_dir / "performance_results_w.csv", encoding="utf-8", newline="") as f:
+                raw_rows = list(csv.DictReader(f))
             self.assertEqual(list(raw_rows[0].keys()), pb.PERF_RAW_FIELDS)
-            sum_rows = list(csv.DictReader(open(res_dir / "performance_summary.csv", encoding="utf-8")))
+            with open(res_dir / "performance_summary.csv", encoding="utf-8", newline="") as f:
+                sum_rows = list(csv.DictReader(f))
             self.assertEqual(list(sum_rows[0].keys()), pb.PERF_SUMMARY_FIELDS)
 
             call_counts["login"] = 10
@@ -454,7 +457,7 @@ class TestSecurityBenchmarkCorrectness(unittest.TestCase):
             ("none_verdict_blocked", "auth_bypass", "c", "login", {"status": "blocked", "data": None}, lambda s, d, ms: None, None, False, "blocked"),
             ("raising_verifier_blocked", "auth_bypass", "c", "login", {"status": "blocked", "data": None}, lambda s, d, ms: (_ for _ in ()).throw(ValueError("bad")), None, False, "blocked"),
             ("no_verifier_blocked", "auth_bypass", "c", "login", {"status": "blocked", "data": None}, None, None, False, "blocked"),
-           ("error_status_false_verdict", "auth_bypass", "b", "login", {"status": "error", "data": "boom"}, lambda s, d, ms: False, None, False, "error"),
+            ("error_status_false_verdict", "auth_bypass", "b", "login", {"status": "error", "data": "boom"}, lambda s, d, ms: False, None, False, "error"),
             ("vuln_cfg_auth_failed", "auth_bypass", "a", "login", {"status": "auth_failed", "data": None}, lambda s, d, ms: False, False, False, "auth_failed"),
             ("malformed_blank_status", "auth_bypass", "b", "login", {"status": "   ", "data": None}, lambda s, d, ms: False, None, False, "error"),
             ("param_sql_login_ok_control", "auth_bypass", "b", "login", {"status": "auth_failed", "data": None}, lambda s, d, ms: False, False, True, "auth_failed"),
@@ -484,8 +487,41 @@ class TestSecurityBenchmarkCorrectness(unittest.TestCase):
                 self.assertIs(row["attack_success"], exp_atk)
                 self.assertIs(row["prevention_verified"], exp_prev)
                 self.assertEqual(row["outcome"], metrics.classify_security_row(row))
+
+                summary = metrics.summarize_by_db_and_config(
+                    rows, db_kinds=("sql",), configs=(cfg,)
+                )[("sql", cfg)]
+                self.assertEqual(summary["n_attack"], 1)
                 if exp_status == "error":
                     self.assertEqual(row["outcome"], "error")
+                    self.assertEqual(summary["n_blocked"], 0)
+                    self.assertEqual(summary["n_bypassed"], 0)
+                    self.assertEqual(summary["n_error"], 1)
+                    self.assertEqual(summary["n_inconclusive"], 0)
+                    self.assertEqual(summary["abr"], 0.0)
+                    self.assertEqual(summary["bpr"], 0.0)
+                    self.assertEqual(summary["error_rate"], 100.0)
+                    self.assertEqual(summary["inconclusive_rate"], 0.0)
+                elif exp_prev is True:
+                    self.assertEqual(row["outcome"], "blocked")
+                    self.assertEqual(summary["n_blocked"], 1)
+                    self.assertEqual(summary["n_bypassed"], 0)
+                    self.assertEqual(summary["n_error"], 0)
+                    self.assertEqual(summary["n_inconclusive"], 0)
+                    self.assertEqual(summary["abr"], 100.0)
+                    self.assertEqual(summary["bpr"], 0.0)
+                    self.assertEqual(summary["error_rate"], 0.0)
+                    self.assertEqual(summary["inconclusive_rate"], 0.0)
+                else:
+                    self.assertEqual(row["outcome"], "inconclusive")
+                    self.assertEqual(summary["n_blocked"], 0)
+                    self.assertEqual(summary["n_bypassed"], 0)
+                    self.assertEqual(summary["n_error"], 0)
+                    self.assertEqual(summary["n_inconclusive"], 1)
+                    self.assertEqual(summary["abr"], 0.0)
+                    self.assertEqual(summary["bpr"], 0.0)
+                    self.assertEqual(summary["error_rate"], 0.0)
+                    self.assertEqual(summary["inconclusive_rate"], 100.0)
 
     def test_mutating_unverified_db_state_never_counts_as_prevention(self):
         def plist(db_kind, operation, ids):

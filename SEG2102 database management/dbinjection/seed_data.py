@@ -24,9 +24,9 @@ DEFAULT_WAIT_TIMEOUT_S = 60
 DEFAULT_WAIT_INTERVAL_S = 0.5
 MAX_WAIT_INTERVAL_S = 2.0
 
-# Synthetic laboratory credentials (verify exact values against pre-2D.2 seed_data.py / payloads).
+# Synthetic laboratory credentials (admin matches payloads.py legitimate login fixtures).
 DEFAULT_ADMIN_USERNAME = "admin"
-DEFAULT_ADMIN_PASSWORD = "admin_password"
+DEFAULT_ADMIN_PASSWORD = "pass_000000"
 DEFAULT_ADMIN_EMAIL = "admin@lab.local"
 DEFAULT_USER_PASSWORD_PREFIX = "password_"
 

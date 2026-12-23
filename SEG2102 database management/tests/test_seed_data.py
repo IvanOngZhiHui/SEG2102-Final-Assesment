@@ -509,6 +509,162 @@ class TestExistingModuleFixtureCompatibility(unittest.TestCase):
             if match and int(match.group(1)) < sd.DEFAULT_PRODUCT_MIN:
                 self.assertIn(stripped, product_names)
 
+    def test_seeded_admin_credentials_match_legit_login_fixtures(self):
+        from dbinjection import payloads
+
+        ids = {"sql": 2, "nosql": 2}
+        total_cases = sum(
+            len(payloads.payload_list(db_kind, operation, ids))
+            for db_kind in ("sql", "nosql")
+            for operation in ("login", "search", "lookup", "profile")
+        )
+        self.assertEqual(total_cases, 35)
+
+        users = sd.generate_users(num_users=sd.DATASET_SCALES[0], seed=42)
+        pg_by_user = {
+            row[1]: dict(zip(sd.PG_USERS_COLUMNS, row))
+            for row in sd.to_pg_user_rows(users)
+        }
+        mongo_by_user = {doc["username"]: doc for doc in sd.to_mongo_user_docs(users)}
+
+        self.assertIn("admin", pg_by_user)
+        self.assertIn("admin", mongo_by_user)
+        pg_admin = pg_by_user["admin"]
+        mongo_admin = mongo_by_user["admin"]
+        self.assertEqual(pg_admin["role"], "admin")
+        self.assertEqual(mongo_admin["role"], "admin")
+
+        fixture_map = {
+            entry[0]: entry
+            for db_kind in ("sql", "nosql")
+            for entry in payloads.payload_list(db_kind, "login", ids)
+        }
+        for name in ("sql_login_legit_admin", "nosql_login_legit_admin"):
+            self.assertIn(name, fixture_map)
+            _, _, args, is_benign, expected_status, _ = fixture_map[name]
+            self.assertTrue(is_benign)
+            self.assertEqual(expected_status, "ok")
+            username, password = args
+            self.assertEqual(username, pg_admin["username"])
+            self.assertEqual(password, pg_admin["password"])
+            self.assertEqual(username, mongo_admin["username"])
+            self.assertEqual(password, mongo_admin["password"])
+
+        self.assertEqual(
+            fixture_map["sql_login_legit_admin"][2],
+            fixture_map["nosql_login_legit_admin"][2],
+        )
+
+    def test_legit_admin_login_fixtures_succeed_across_all_configs(self):
+        from dbinjection import handlers, payloads
+
+        login_sql_re = re.compile(
+            r"^SELECT id, username, role FROM users "
+            r"WHERE username = '([^']*)' AND password = '([^']*)'$"
+        )
+
+        class _FakePgCursor:
+            def __init__(self, rows):
+                self._rows = rows
+                self._result = None
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                return False
+
+            def execute(self, query, params=None):
+                if params is not None:
+                    if query != (
+                        "SELECT id, username, role FROM users "
+                        "WHERE username = %s AND password = %s"
+                    ):
+                        raise AssertionError(f"Unexpected parameterized SQL: {query!r}")
+                    username, password = params
+                else:
+                    match = login_sql_re.fullmatch(query)
+                    if match is None:
+                        raise AssertionError(f"Unexpected SQL: {query!r}")
+                    username, password = match.groups()
+                self._result = next(
+                    (
+                        (r[0], r[1], r[4])
+                        for r in self._rows
+                        if r[1] == username and r[2] == password
+                    ),
+                    None,
+                )
+
+            def fetchone(self):
+                return self._result
+
+        class _FakePgConn:
+            def __init__(self, rows):
+                self._rows = rows
+
+            def cursor(self):
+                return _FakePgCursor(self._rows)
+
+            def commit(self):
+                pass
+
+            def rollback(self):
+                pass
+
+        class _FakeMongoCol:
+            def __init__(self, docs):
+                self._docs = docs
+
+            def find_one(self, query):
+                for doc in self._docs:
+                    if all(doc.get(k) == v for k, v in query.items()):
+                        return dict(doc)
+                return None
+
+        users = sd.generate_users(num_users=10, seed=42)
+        pg_conn = _FakePgConn(sd.to_pg_user_rows(users))
+        mongo_col = _FakeMongoCol(sd.to_mongo_user_docs(users))
+        ids = {"sql": 2, "nosql": 2}
+
+        checked_names = {
+            "sql_login_legit_admin",
+            "sql_login_legit_wrong_password",
+            "sql_login_legit_ghost_user",
+            "nosql_login_legit_admin",
+            "nosql_login_legit_wrong_password",
+            "nosql_login_legit_ghost_user",
+        }
+        seen = set()
+
+        for db_kind, registry, handle, id_key in (
+            ("sql", handlers.PG_REGISTRY, pg_conn, "id"),
+            ("nosql", handlers.MONGO_REGISTRY, mongo_col, "uid"),
+        ):
+            for name, _, args, is_benign, expected_status, _ in payloads.payload_list(
+                db_kind, "login", ids
+            ):
+                if name not in checked_names:
+                    continue
+                self.assertTrue(is_benign)
+                seen.add(name)
+                for cfg in ("a", "b", "c", "d"):
+                    res = registry[("login", cfg)](handle, *args)
+                    self.assertEqual(
+                        res["status"],
+                        expected_status,
+                        f"{name} under {db_kind}/{cfg} returned {res!r}",
+                    )
+                    if expected_status == "ok":
+                        self.assertEqual(
+                            res["data"],
+                            {id_key: 1, "username": "admin", "role": "admin"},
+                        )
+                    else:
+                        self.assertIsNone(res["data"])
+
+        self.assertEqual(seen, checked_names)
+
 
 if __name__ == "__main__":
     unittest.main()
