@@ -1,25 +1,132 @@
 # HANDOVER — dbinjection Local Laboratory
 
-**Current Milestone:** Phase 2F.3 Complete (Final Documentation & Configuration Reconciliation)  
-**Next Milestone:** Phase 3 — Live Database Verification (**PENDING**)  
-**Date Updated:** 2026-12-23
+**Project:** A Comparative Study of SQL and NoSQL Injection Attacks and Prevention Techniques  
+**Course:** SEG2102 — Database Management  
+**Current milestone:** Phase 7B documentation prepared; implementation, live experiments, evidence organization and README preview verified  
+**Next milestone:** Phase 7C — Final verification and GitHub submission (pending)  
+**Date updated:** 2026-12-24
 
----
+> Local teaching laboratory only. Use synthetic data and dedicate both databases to `dbinjection_lab`. Keep ports bound to loopback and credentials outside Git. Do not deploy the intentionally vulnerable baseline or run the experiments against real systems.
 
-## Original Eight-Phase Roadmap
+## Project status
 
-| Phase | Scope | Status | Notes |
+| Phase | Scope | Status | Evidence / note |
 |---|---|---|---|
-| **Phase 1** | Initial repository & laboratory implementation | Complete | Precedes Phase 2 offline hardening and correctness corrections. |
-| **Phase 2** | Offline corrections, configuration, tests, and documentation (2A–2F.3) | Complete | All Phase 2 offline checks and tests reported passing by project owner; see breakdown below. |
-| **Phase 3** | **Live database verification** (Docker, Compose health checks, live readiness, seeding audit, RBAC/view checks) | **PENDING** | No Docker commands, live DB tests, or benchmarks executed yet. |
-| **Phase 4** | Original roadmap Phase 4 *(title/scope not attached in this Phase 2F.3 pass — preserve verbatim from original roadmap / Git history)* | Pending | Blocked behind Phase 3 live verification. |
-| **Phase 5** | Original roadmap Phase 5 *(title/scope not attached in this Phase 2F.3 pass — preserve verbatim from original roadmap / Git history)* | Pending | — |
-| **Phase 6** | Original roadmap Phase 6 *(title/scope not attached in this Phase 2F.3 pass — preserve verbatim from original roadmap / Git history)* | Pending | — |
-| **Phase 7** | Original roadmap Phase 7 *(title/scope not attached in this Phase 2F.3 pass — preserve verbatim from original roadmap / Git history)* | Pending | — |
-| **Phase 8** | Original roadmap Phase 8 *(title/scope not attached in this Phase 2F.3 pass — preserve verbatim from original roadmap / Git history)* | Pending | — |
+| 1 | Initial repository and laboratory implementation | Complete | Modular Python laboratory |
+| 2 | Offline corrections, configuration, tests and documentation (2A–2F.3) | Complete | Regression checks passed |
+| 3 | Live database verification | Complete | Healthy containers, Python readiness, seeding and schema/role/view checks |
+| 4 | Smoke test | Complete | 140 security records and 320 successful measured requests |
+| 5 | Final benchmark experiments | Complete | 1k, 10k and 100k datasets; 420 security executions and 96,000 measured requests |
+| 6 | Result tables, figures and scalability charts | Complete | 22 PNG figures and 7 tables |
+| 7A | Evidence organization | Complete | 27 screenshots and publication-ready table/figure layout |
+| 7B.1 | Project README and GitHub-root README | Complete | Both sets of paths verified; root Markdown preview confirmed |
+| 7B.2 | Handover and changelog | Prepared | Replace the two existing documentation files and review |
+| 7C | Final repository verification and submission | Pending | Verify tracked files, local-secret exclusions, commit and remote GitHub display |
+| 8 | Original roadmap scope not fully recorded in supplied history | Outside this coding handover | Academic results discussion and conclusion are assigned to another group member; share verified evidence with them |
 
----
+Phases 3–6 were performed by the project owner in the Windows PowerShell environment. The counts below are recorded evidence, not results from a new run in this documentation pass.
+
+## Verified environment and experiment design
+
+| Item | Recorded value |
+|---|---|
+| OS | Windows 11 Pro, 64-bit |
+| CPU | Intel Core i3-1115G4 @ 3.00 GHz, 2 physical cores |
+| RAM | Approximately 7.8 GB |
+| Python | 3.14.5 |
+| Docker Engine / Compose | 29.10.2 / 5.8.1 |
+| PostgreSQL | postgres:16 image; psql client 16.16 |
+| MongoDB | mongo:7.0 image; mongod 7.0.50 |
+| Local lab database | dbinjection_lab (both engines) |
+| Seed | 42 |
+| Configurations | A vulnerable, B secure query handling, C blocklist filtering, D hardened |
+| Workload | login, search, lookup, profile |
+| Measured requests per performance combination | 1,000 |
+| Configured warm-up requests per combination | 10 (not counted in measured requests) |
+
+| Dataset | Users | Products | Security cases | Measured requests |
+|---|---:|---:|---:|---:|
+| Smoke (separate) | 100 | 100 | 140 | 320 |
+| 1k | 1,000 | 100 | 140 | 32,000 |
+| 10k | 10,000 | 500 | 140 | 32,000 |
+| 100k | 100,000 | 5,000 | 140 | 32,000 |
+| **Final total (excludes smoke)** | — | — | **420** | **96,000** |
+
+## Verification record
+
+| Check | Result |
+|---|---|
+| Docker Compose config | Valid |
+| PostgreSQL and MongoDB health checks | Both healthy, ports bound to 127.0.0.1 |
+| Python readiness check | Both dedicated databases ready |
+| Smoke schema and data | 100 users and 100 products in each database |
+| MongoDB users_safe | View contained 100 smoke records; zero password fields exposed |
+| PostgreSQL restricted role | Reported email update allowed; role and password update privileges denied |
+| Offline regression test run | 67 tests passed and 262 subtests passed |
+| Final security records | 420 = 252 attack executions + 168 benign executions |
+| Final security outcomes | 171 blocked, 66 bypassed, 15 error, 0 inconclusive, 168 correct benign |
+| Final performance | 96 combinations; 96,000 successful measured requests, 0 failed |
+| Generated figures / tables | 22 PNG / 7 table files (4 CSV and 3 Markdown) |
+| Screenshots | 27 files, correctly moved to docs/screenshots |
+| README preview | Root README: all 10 embedded image paths present; owner confirmed images render |
+
+The security rates pool repeated case executions over all three scales. Errors and inconclusive outcomes are not counted as verified prevention. Estimated QPS is 1,000 divided by mean latency in milliseconds, not measured concurrent throughput. The MongoDB projection view is not equivalent to PostgreSQL database-enforced least privilege. The checks listed here do not establish that every possible role permission or runtime timeout was independently tested.
+
+## Repository and output locations
+
+The actual Git repository root is one directory above the database-management project:
+
+```text
+SEG2102 Final Assesment/
+├── README.md                        # GitHub landing page
+└── SEG2102 database management/
+    ├── README.md                    # Project documentation and reproduction commands
+    ├── AGENTS.md
+    ├── HANDOVER.md
+    ├── CHANGELOG.md
+    ├── .env.example
+    ├── .gitignore
+    ├── docker-compose.yaml
+    ├── dbinjection/
+    ├── tests/
+    ├── scripts/
+    ├── report-notes/
+    ├── docs/
+    │   └── screenshots/             # 27 PNG evidence files
+    └── results/
+        ├── final/
+        │   ├── figures/             # 22 published charts
+        │   └── tables/              # 7 published table files
+        └── smoke/                   # Local-only smoke evidence
+```
+
+The nested project README uses paths relative to the project folder. The GitHub-root README uses the encoded project-directory prefix in asset/file links. When updating the project README, regenerate or synchronize the root copy so that their evidence and instructions do not diverge.
+
+### Final processed outputs
+
+- [Security summary](results/final/tables/security_summary.md), [security CSV](results/final/tables/security_summary.csv), [by-scale security CSV](results/final/tables/security_summary_by_scale.csv)
+- [Performance comparison](results/final/tables/performance_comparison.md), [performance CSV](results/final/tables/performance_comparison.csv)
+- [Scalability comparison](results/final/tables/scalability_summary.md), [scalability CSV](results/final/tables/scalability_summary.csv)
+- [All final charts](results/final/figures/)
+- [All execution screenshots](docs/screenshots/)
+
+The working files `results/security_results_<label>.csv`, `results/security_results_all.csv`, `results/performance_results_<label>.csv` and `results/performance_summary.csv` are retained locally. The working `results/figures/` and `results/tables/` directories are also retained for regeneration. Only audited final processed figures and tables are intended for publication under `results/final/`. Keep smoke outputs separate.
+
+## Reproduction and maintenance
+
+Use the [project README](README.md) for the complete PowerShell workflow and POSIX equivalents, including the correct seeding flags, environment loading and CLI arguments. Installation, offline tests, database startup, seeding, benchmarks, chart generation and shutdown are separate steps.
+
+- Offline test command: `python -m pytest tests -q` in the installed virtual environment.
+- Live benchmarks require Docker and the configured local database instances. Offline testing and processing existing CSVs do not.
+- Chart generators are in `scripts/generate_security_charts.py`, `scripts/generate_performance_charts.py` and `scripts/generate_scalability_charts.py`. They read the working benchmark data and write working figures/tables, not the final publication snapshot.
+- Preserve the completed run data before any reseeding or repeated benchmark label. Reseeding rebuilds the lab data; a repeated scale label may replace corresponding working CSVs.
+- Use `docker compose --env-file .env down` when finished with the laboratory to stop containers while preserving volumes. Do not delete volumes merely for documentation or submission.
+
+No new live runs are necessary for Phase 7C.
+
+## Historical Phase 2 record
+
+The following Phase 2 sub-phase records and reconciled facts are preserved from the previous handover. Any reference to Phase 3 being pending describes the status **at that earlier milestone**, not the current project.
 
 ## Completed Phase 2 Corrections
 
@@ -47,22 +154,27 @@
 
 ---
 
-## Phase 3 — Live Database Verification Checklist (PENDING)
+## Phase 7C — Final verification and submission checklist (pending)
 
-- [ ] Install Docker Desktop (Windows) / Docker Engine and verify `docker --version` and `docker compose version`.
-- [ ] Copy `.env.example` to `.env` (if not already present) and replace all `replace-with-local-*` placeholder passwords with unique local-only passwords (set both `MONGO_USER` and `MONGO_PASSWORD` if testing authenticated MongoDB).
-- [ ] Confirm `dbinjection/seed_data.py --help` flags match `Makefile` (`--num-users`, `--wait-timeout`, `--wait-only`, `--check-target`, `--dry-run`) and confirm how product counts (`100`, `500`, `5,000`) are selected per scale.
-- [ ] Validate Compose config: `docker compose --env-file .env config --quiet`.
-- [ ] Start containers and wait for health checks: `docker compose --env-file .env up -d --wait --wait-timeout 60`.
-- [ ] Confirm port bindings remain strictly on `127.0.0.1` via `docker compose --env-file .env ps`.
-- [ ] Load `.env` safely in PowerShell and run `.\.venv\Scripts\python -m dbinjection.seed_data --wait-only --wait-timeout 60`.
-- [ ] Seed and verify idempotency across `1k` (`1,000` / `100`), `10k` (`10,000` / `500`), and `100k` (`100,000` / `5,000`).
-- [ ] Verify PostgreSQL role isolation and grants live:
-  - `PG_FULL_USER` performs expected DML on `public.users` and `public.products`.
-  - `PG_HARDENED_USER` can `SELECT` on `public.users` / `public.products` and `UPDATE (email)` only on `public.users`, and is denied `INSERT`, `DELETE`, DDL, and updates to non-`email` columns.
-  - Per-role `statement_timeout` and `lock_timeout` apply at runtime.
-- [ ] Verify MongoDB `users_safe` view omits `password`, test behavior under `d`, and verify whether direct reads to `users` are restricted when authentication is enabled.
-- [ ] Execute live benchmark runs separately from setup across `a–d`, `login/search/lookup/profile`, and `1k/10k/100k`, and verify `results/performance_warmup_failures_<label>.csv` handling.
-- [ ] Audit final outputs (confirm zero credentials/private paths) before copying verified results to `results/final/` and `outputs/final/`.
-- [ ] Shut down cleanly (`docker compose --env-file .env down --remove-orphans`, or `-v` to wipe lab volumes).
-- [ ] Restore the original verbatim text of Phases 4–8 above from your local roadmap document if needed.
+Run the verification commands from the database-management project directory.
+
+- [ ] Rerun offline tests on the submission checkout: `.\.venv\Scripts\python.exe -m pytest tests -q`. Record actual output; the historic baseline is 67 passed and 262 subtests passed.
+- [ ] Verify Git tracks exactly 27 PNG screenshots: `@(git ls-files -- 'docs/screenshots/*.png').Count`.
+- [ ] Verify Git tracks exactly 22 final PNG figures: `@(git ls-files -- 'results/final/figures/*.png').Count`.
+- [ ] Verify Git tracks exactly 7 final table files: `@(git ls-files -- 'results/final/tables/*').Count`.
+- [ ] Confirm both README previews render and relative links resolve; the root image preview was already confirmed in Phase 7B.1.
+- [ ] Review all evidence that will be published for credentials or unnecessary sensitive personal identifiers. Do not read, print or commit the private .env file. Confirm .env, .venv, raw runs, caches and local database data are ignored and not already tracked.
+- [ ] Review the tracked/staged changes using `git status --short` and `git diff --cached --stat`. Stage only intended files after review.
+- [ ] Commit the intended documentation changes, verify the correct GitHub repository and branch, and push only when ready to submit.
+- [ ] Open the remote repository landing page to confirm images/tables and project instructions display correctly.
+- [ ] Share published processed outputs with the group member responsible for academic results, analysis and conclusion.
+
+### Most recent reported Git status (before Phase 7B.2 replacement)
+
+```text
+ M README.md
+?? ../README.md
+```
+
+The project owner subsequently confirmed the root README preview works. Replacing HANDOVER.md and CHANGELOG.md is expected to add their modifications to Git status. This is a historical status report, not a fresh verification of the local checkout.
+

@@ -2,14 +2,80 @@
 
 All notable project changes are organized by implementation phase. Dates are recorded only where explicitly verified.
 
-## [Unreleased] — Pending Phase 3
+## [Unreleased] — Phase 7C final verification and submission
 
 ### Pending
-- Install Docker and execute live PostgreSQL 16 and MongoDB 7.0 container verification (`docker compose config --quiet`, `up -d --wait`, `ps`).
-- Run live readiness polling (`--wait-only`), deterministic seeding and idempotency checks across `1k` (`1,000` / `100`), `10k` (`10,000` / `500`), and `100k` (`100,000` / `5,000`), and confirm exact `seed_data.py` CLI options for product counts.
-- Run live runtime role/grant enforcement tests (`PG_FULL_USER` vs. `PG_HARDENED_USER`, per-role timeouts) and verify MongoDB `users_safe` projection view behavior and limitations.
-- Execute the full benchmark matrix (`python -m dbinjection.run_benchmark`) separately from setup and publish verified outputs to `results/final/` and `outputs/final/`.
-- Progress through Phases 4–8 per the original eight-phase roadmap after Phase 3 verification completes.
+- Run the final offline regression tests on the submission checkout and review Git status.
+- Confirm both README files render correctly, all evidence files are tracked, and no credentials, private identifiers or temporary outputs are staged for publication.
+- Review the final changes, commit the intended documentation updates, push to the correct GitHub repository and verify the remote landing page.
+- Share the final evidence with the group member responsible for academic results, analysis and conclusions. No new benchmark executions are required for the documentation handover.
+
+## [Phase 7B] — Repository documentation and handover
+
+### Changed
+- Replaced the project README with a reproducibility-focused document covering the project structure, configurations A–D, four operations, three dataset scales, lab setup, benchmark commands, metrics, screenshots, and verified result tables and charts.
+- Created a GitHub-root README one directory above the project, with project-relative asset links adjusted for the actual Git repository layout. Retained the project README and the separate report-notes README.
+- Updated HANDOVER.md and CHANGELOG.md to reflect the completed live experiments, local output policy, verified result counts and outstanding submission checks.
+
+### Verification
+- The project owner confirmed that all 10 embedded image paths in the GitHub-root README exist and that the Markdown preview displays the images correctly.
+- No benchmark reruns or experiment implementation changes were made during this documentation phase.
+
+## [Phase 7A] — Evidence organization and publication layout
+
+### Changed
+- Moved all 27 screenshots from the nested package documentation folder into the project-level `docs/screenshots/` directory. Corrected the duplicate .png extension on screenshot 01, the spelling of screenshot 05, and the name of screenshot 25.
+- Copied the 22 verified generated figures and 7 table files to `results/final/figures/` and `results/final/tables/`, retaining the working outputs in their original local locations.
+- Kept the existing .gitignore policy: working benchmark CSVs, smoke outputs, environment files and local artifacts remain ignored; the final processed outputs are eligible for version control.
+
+### Verification
+- Project owner supplied the directory listings showing the 27 screenshot files, 22 PNG charts and 7 table files (4 CSV, 3 Markdown), and reported a clean Git working tree after organizing the evidence.
+- Final review of tracked files, contents and remote GitHub publication remains part of Phase 7C.
+
+## [Phase 6] — Security, performance and scalability outputs
+
+### Added
+- `scripts/generate_security_charts.py`: security comparison tables and five security figures, excluding smoke-test records.
+- `scripts/generate_performance_charts.py`: comparison table and 12 charts covering mean latency, median latency, P95 latency and estimated QPS at the three final dataset scales.
+- `scripts/generate_scalability_charts.py`: scalability comparison table and five figures across dataset sizes, including hardened search mean latency.
+
+### Verification
+- Security data: 420 case executions (252 attack attempts, 168 benign attempts); 171 blocked, 66 bypassed, 15 errors, 0 inconclusive attacks and 168 correct benign outcomes.
+- Performance comparison: 96 combinations and 96,000 measured requests, all successful (zero failed requests); warm-ups excluded.
+- Scalability comparison: 32 database/configuration/operation groups across three scales.
+- Output totals: 22 figures and 7 table files. Attack errors were not counted as blocked; estimated QPS is reciprocal mean latency, not measured concurrent throughput.
+
+## [Phase 5] — Full benchmark experiments
+
+### Executed
+- Seeded deterministic synthetic datasets with user/product counts of 1,000/100, 10,000/500 and 100,000/5,000, using scale labels 1k, 10k and 100k.
+- Executed security and performance benchmarks separately for the two engines, four configurations and four operations at each scale.
+- Recorded 140 security case executions and 32,000 measured performance requests per scale, using 1,000 measured requests and 10 configured warm-ups per performance combination.
+
+### Verification
+- Consolidated security records total 420; all three final scale labels are present.
+- Recorded 96,000 successful measured requests across the final scales; all 96 performance summary combinations are present.
+- Retained source benchmark CSVs locally, separate from smoke results and published summaries.
+
+## [Phase 4] — Live smoke testing
+
+### Executed
+- Used a dedicated synthetic smoke dataset with 100 users and 100 products.
+- Verified the security harness across configurations A–D, yielding 140 security records.
+- Verified the performance harness with 10 measured requests per database/configuration/operation combination, yielding 320 successful measured requests.
+- Archived smoke-test working CSVs separately under `results/smoke/` to avoid including them in final research outputs.
+
+## [Phase 3] — Live database verification
+
+### Executed
+- Installed and verified Docker Desktop, Docker Engine and Docker Compose on Windows.
+- Resolved local configuration and database readiness issues without publishing credentials.
+- Confirmed both PostgreSQL 16 and MongoDB 7.0 containers were healthy with loopback-only port bindings, and confirmed Python connectivity to both dedicated lab databases.
+- Verified deterministic smoke data seeding, MongoDB safe-view records and absence of exposed password fields, PostgreSQL application-role connection and hardened-role email/role/password update privileges.
+- Retained the recorded offline regression-test result: 67 passed and 262 subtests passed.
+
+### Scope
+- The MongoDB safe projection view is not equivalent to PostgreSQL role-level enforcement. No claim is made that every possible database permission or runtime timeout was independently exercised in the live screenshot evidence.
 
 ## [Phase 2F.3] — 2026-12-23
 
