@@ -1,4 +1,4 @@
-﻿# A Comparative Study of SQL and NoSQL Injection Attacks and Prevention Techniques
+# A Comparative Study of SQL and NoSQL Injection Attacks and Prevention Techniques
 
 **SEG2102 — Database Management | Final Assessment**
 
@@ -18,6 +18,8 @@ This project is a reproducible, local database security and performance laborato
 - [Performance benchmark results](#8-performance-benchmark-results)
 - [Scalability benchmark results](#9-scalability-benchmark-results)
 - [Output files and reproducibility](#10-output-files-and-reproducibility)
+- [Results and Discussion](#11-results-and-discussion)
+- [Conclusion and Future Work](#12-conclusion-and-future-work)
 
 ## 1. Project overview
 
@@ -60,7 +62,8 @@ SEG2102 database management/
 │   ├── generate_performance_charts.py
 │   └── generate_scalability_charts.py
 ├── docs/
-│   └── screenshots/                 # 27 experiment evidence images
+│   ├── screenshots/                 # 27 experiment evidence images
+│   └── report-figures/              # 3 figures from the group report
 ├── report-notes/
 │   └── README.md
 ├── results/
@@ -419,6 +422,7 @@ The repository publishes the processed experiment evidence under [results/final/
 | 5 security charts, 12 performance charts and 5 scalability charts | [figures/](SEG2102%20database%20management/results/final/figures/) |
 | 4 CSV and 3 Markdown tables | [tables/](SEG2102%20database%20management/results/final/tables/) |
 | 27 execution screenshots | [docs/screenshots/](SEG2102%20database%20management/docs/screenshots/) |
+| 3 supplementary report figures | [docs/report-figures/](SEG2102%20database%20management/docs/report-figures/) |
 
 Working CSVs are generated locally under `results/` during the experiment:
 
@@ -431,5 +435,126 @@ The working CSVs and intermediate outputs are ignored by Git; the committed fina
 
 The results are descriptive measurements of a synthetic workload in a local environment, with a finite set of security test cases. They are not a guarantee of universal attack prevention or a general database performance ranking.
 
-For academic discussion and conclusions, refer to the accompanying group assessment report.
+## 11. Results and Discussion
 
+> Concise summary of the group assessment report. Its table, figure and citation numbers are retained; refer to the full academic report for the complete discussion and bibliography.
+
+Across the three dataset sizes, the experiment recorded 420 security executions (252 attack attempts and 168 benign requests) and 96,000 successful measured performance requests.
+
+### Security Results
+
+Security outcomes were consistent at 1k, 10k and 100k users. Configurations B and D blocked all 21 distinct tested attacks across both databases. Configuration C still permitted 18.18% of PostgreSQL attacks and 30% of MongoDB attacks. Errors are reported separately rather than counted as prevention. No false positives were observed in the seven benign cases per database and configuration.
+
+**Table III: Security Outcomes Pooled over Three Dataset Sizes**
+
+| Database | Config | Attempts | Blocked | Bypassed | Error | ABR |
+|---|---|---|---|---|---|---|
+| PostgreSQL | A | 33 | 0 | 27 | 6 | 0% |
+| PostgreSQL | B | 33 | 33 | 0 | 0 | 100% |
+| PostgreSQL | C | 33 | 24 | 6 | 3 | 72.73% |
+| PostgreSQL | D | 33 | 33 | 0 | 0 | 100% |
+| MongoDB | A | 30 | 0 | 24 | 6 | 0% |
+| MongoDB | B | 30 | 30 | 0 | 0 | 100% |
+| MongoDB | C | 30 | 21 | 9 | 0 | 70% |
+| MongoDB | D | 30 | 30 | 0 | 0 | 100% |
+
+![Attack outcomes by database and configuration](SEG2102%20database%20management/docs/report-figures/report-figure-02-attack-outcomes.png)
+
+*Fig. 2. Attack outcomes by database and configuration.*
+
+Table IV identifies the cases that the blocklist missed or that produced errors in the vulnerable and filtering configurations.
+
+**Table IV: Outcome of Each Attack Payload under A and C (B and D Blocked All)**
+
+| Attack payload | A | C |
+|---|---|---|
+| SQL login: comment truncation (2 variants) | Bypass | Blocked |
+| SQL login: numeric OR with comment | Bypass | Blocked |
+| SQL login: ' OR '1'='1 | Bypass | Bypass |
+| SQL login: OR 'a'='a | Bypass | Bypass |
+| SQL login: UNION, wrong column count | Error | Blocked |
+| SQL search: UNION password extraction | Bypass | Blocked |
+| SQL lookup: 0 OR 1=1 | Bypass | Blocked |
+| SQL lookup: 0 OR 'a'='a (unclosed quote) | Error | Error |
+| SQL lookup: time-based blind | Bypass | Blocked |
+| SQL profile: stacked role change | Bypass | Blocked |
+| NoSQL login: \$ne, \$gt, \$regex (4 variants) | Bypass | Blocked |
+| NoSQL login: \$ne nested in \$in | Error | Blocked |
+| NoSQL login: \$exists | Bypass | Bypass |
+| NoSQL search: \$where with sleep | Error | Blocked |
+| NoSQL lookup: \$gt | Bypass | Blocked |
+| NoSQL lookup: \$exists | Bypass | Bypass |
+| NoSQL profile: role mass assignment | Bypass | Bypass |
+
+### Performance Results
+
+PostgreSQL recorded lower median latency for login, search and lookup in all 36 comparisons; MongoDB recorded lower median latency for profile updates in all 12 comparisons. PostgreSQL's update-log persistence is one possible explanation, but it was not tested independently. Median latency is less sensitive to unusually slow requests; estimated QPS is derived from mean latency and is not measured concurrent throughput.
+
+**Table V: Median Latency (ms) at 100,000 Users (PG = PostgreSQL, MG = MongoDB)**
+
+| Operation | DB | A | B | C | D | P95 (B) | QPS (B) |
+|---|---|---|---|---|---|---|---|
+| Login | PG | 0.77 | 0.81 | 0.83 | 0.75 | 1.93 | 950 |
+| Login | MG | 1.33 | 1.67 | 1.34 | 1.46 | 5.00 | 415 |
+| Search | PG | 4.76 | 5.37 | 4.44 | 4.20 | 16.58 | 139 |
+| Search | MG | 7.15 | 6.88 | 6.91 | 8.53 | 13.11 | 126 |
+| Lookup | PG | 0.73 | 0.83 | 0.96 | 1.05 | 1.57 | 1022 |
+| Lookup | MG | 1.83 | 1.72 | 1.46 | 1.77 | 2.50 | 548 |
+| Profile update | PG | 2.19 | 2.29 | 2.29 | 2.28 | 3.72 | 383 |
+| Profile update | MG | 1.55 | 1.60 | 1.57 | 1.62 | 3.45 | 462 |
+
+![Change in median latency against Configuration A](SEG2102%20database%20management/docs/report-figures/report-figure-03-median-latency-change.png)
+
+*Fig. 3. Change in median latency against Configuration A. The shaded band is the variation measured between identical code paths.*
+
+For MongoDB login, search and profile updates, configurations B and D use the same query paths. Their measured differences ranged from −19.2% to +24.0%; 59 of the 72 protected-versus-A comparisons fell within this empirical variation band. This suggests that no consistent slowdown was established, not that security has zero overhead. PostgreSQL lookup was consistently slower under B–D than A, by up to 42.3%, but the absolute increase was at most 0.31 ms.
+
+### Scalability Results
+
+![Median latency of Configuration B as the dataset grows](SEG2102%20database%20management/docs/report-figures/report-figure-04-scalability-config-b.png)
+
+*Fig. 4. Median latency of Configuration B as the dataset grows.*
+
+Median search latency increased approximately 3.2–5.5 times between the smallest and largest datasets, while the other operations remained comparatively stable. Indexed single-user operations scale differently from substring product searches, which may examine many entries. Both user and product counts grew together (from 1,000 to 100,000 users and 100 to 5,000 products), so the increase cannot be attributed to user count alone. Search latency increased across all configurations, including A.
+
+### Comparative Analysis and Discussion
+
+- **Secure query construction:** PostgreSQL parameter binding and MongoDB input-type validation and allowed-field lists separate user input from query structure. B blocked every tested attack without relying on known attack signatures.
+- **Blocklist limitations:** C missed quoted SQL tautologies, the MongoDB `$exists` operator and role mass assignment. The malformed PostgreSQL case that passed the filter but returned an error also suggests that the measured bypass rate may understate weaknesses.
+- **Defense in depth:** Both role-change attacks succeeded under A; only the MongoDB variant succeeded under C. Neither succeeded under B or D. D adds PostgreSQL column-level privilege restrictions, while MongoDB's password-excluding view is not enforced by a restricted database role. Equal observed block rates do not make these additional controls unnecessary.
+
+The comparison with previous approaches is qualitative: studies use different datasets and metrics, so their reported percentages are not directly comparable.
+
+**Table VI: Proposed Approach Compared with Existing Solutions**
+
+| Approach | Strength | Weakness |
+|---|---|---|
+| Proposed: secure construction with least privilege (B, D) | Blocked all 21 distinct payloads on two database models. Needs no training data. Overhead within measurement variation. | Must be applied to every query. Does not detect or log attacks. Validation rules are written per operation. |
+| Signature filtering (C); validation and firewall [12] | Can be added in front of existing code without rewriting queries. | Missed quoted tautologies, \$exists and mass assignment in our tests. Needs constant updating. |
+| Machine learning detection [16], [18], [19] | Learns varied patterns. [18] reports 99% accuracy. [19] also ranks attacks by priority. | [18] reports 97% recall, so some attacks are missed. Depends on training data. Evaluated on SQL injection only. |
+| Encrypted queries [13] | Protects stored data as well as the query. | Adds key management. Not shown to suit NoSQL queries. |
+| Dynamic testing [14] | Finds vulnerable parameters using many generated attack variants. | Finds flaws but does not block attacks at run time. |
+
+The findings support parameterized queries, input validation and database-specific controls recommended in the literature [2], [4], [5], [24]. Fixed rules can miss changed patterns [11], [25]. Detection and dynamic testing complement secure queries, but cannot replace them. The lack of a consistent slowdown here is not directly comparable to the overhead of more complex hybrid or machine-learning systems [8].
+
+## 12. Conclusion and Future Work
+
+### Summary of Key Findings and Objectives
+
+The study met its three objectives: demonstrate injection effects on intentionally vulnerable systems, implement four operations across four configurations in both databases, and compare security and performance at three dataset sizes. Secure query construction (B) and defense in depth (D) achieved 100% observed blocking with no false positives in the test suite; filtering (C) was less effective. No consistent security-related slowdown was established, although search became slower as the datasets grew.
+
+### Contributions and Implications for Practice
+
+The study provides a reproducible SQL–NoSQL comparison using the same operations and measures, differentiating verified prevention from errors. Use parameterized queries and restricted roles in PostgreSQL, and structured queries, type validation and allowed fields in MongoDB. Treat blocklists and detection tools as supplementary controls and improve search efficiency rather than removing security checks.
+
+### Limitations
+
+- The fixed attack corpus and synthetic benign inputs limit generalization. A real benign query such as “Student Union” may trigger C's blocklist despite the observed 0% false-positive rate.
+- Performance was measured once on one laptop, with a fixed A–D order and no concurrent clients. Timing variation and order effects limit conclusions about precise security overhead.
+- MongoDB's safe view did not implement database-enforced role restrictions comparable to PostgreSQL. Plaintext synthetic passwords were used only for the local laboratory and are unsuitable for production.
+
+### Recommendations for Future Research
+
+Expand automated attack and realistic benign-input coverage [14]; repeat runs in randomized order and test concurrent workloads. Evaluate MongoDB database roles, search-specific indexes and complementary attack detection or prioritization tools [19].
+
+**Conclusion:** Treat user input as data, not executable query structure. In this laboratory, secure construction was more effective than blocklist filtering and did not establish a consistent performance penalty. These findings apply to the tested workloads and attack cases, not to every possible deployment.
